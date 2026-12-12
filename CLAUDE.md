@@ -9,7 +9,7 @@ presupuesto/observabilidad de gasto LLM (`budget.py`, `cost_catalog.py`,
 `models/llm_usage.py`), huellas de idempotencia (`fingerprint.py`), eval
 harness, activity logging y modelos de datos.
 
-GitHub: https://github.com/NICKNAMEUGC/nickname-common · v0.2.2 · Python >=3.12 · CI: `.github/workflows/verify.yml` (pytest en PR)
+GitHub: https://github.com/NICKNAMEUGC/nickname-common · v0.2.3 · Python >=3.12 · CI: `.github/workflows/verify.yml` (pytest en PR)
 
 ## Reglas del repo
 - Cero dependencias externas (`setup.py` con `install_requires=[]`). Cada agente trae las suyas (Flask, etc.).
@@ -39,6 +39,8 @@ from nickname_common import (
 from nickname_common.odoo_client import OdooService
 #   XML-RPC + circuit breaker (60s tras fallo de red/timeout — NO de auth) + lazy auth + RLock. company_id default=2 (hardcoded).
 #   search / search_read / read / create / write / unlink / execute_with_context / test_connection
+from nickname_common.odoo_expediente import ExpedienteReader, ExpedienteCatalog, ModelSpec, OdooReadIdentity, ExpedienteScopeError
+#   OPT-IN, solo lectura: expedientes de servicios centrales aislados por company_id explícito (ver sección propia).
 from nickname_common.hubspot_client import HubSpotService
 #   REST + retry en 429 (10s x intento, max 3). search_all (paginado) / search_modified / get_associations
 from nickname_common.llm import get_model, all_models, all_tiers, provider_of, capabilities, is_routable, gemini_config_sdk, gemini_config_rest
@@ -59,6 +61,13 @@ from nickname_common.budget import BudgetGuard, BudgetStore, BudgetStatus, Budge
 from nickname_common.cost_catalog import estimate_cost_micros, known_models, CATALOG_VERSION
 from nickname_common.fingerprint import fingerprint, idempotency_key
 ```
+
+## Expedientes de servicios centrales (`odoo_expediente.py`, opt-in)
+- Envuelve un `OdooService` **inyectado por el runtime** (no lee credenciales del entorno) y reutiliza su `execute`. `OdooService`, `ODOO_COMPANY_ID` y `self.company_id` no cambian para los callers legacy.
+- Cada RPC exige un `company_id` de expediente explícito (int real > 0, en `allowed_company_ids`; sin compañía por defecto; company 8 ROOM SERVICE denegada) y fuerza `['&', ['company_id','=',cid], <dominio del llamante como UNA expresión>]` + context `{'allowed_company_ids': [cid]}`, nuevo en cada llamada. Un OR u operador colgante no relaja la compañía.
+- Solo `search_read`; `read(ids)` = `search_read` con dominio de IDs y compañía. Sin método, context ni sudo elegibles por el llamante. Hojas de dominio: campos del catálogo, sin rutas con punto ni `any`/`child_of`.
+- Catálogo (`ExpedienteCatalog`) fijado por el runtime: modelos, campos y relaciones Many2one/x2many. Cada registro debe devolver su `company_id`; cada relación se verifica en su modelo destino con el mismo dominio y context. Cruzada, omitida, compartida (`company_id=False`) o no verificable → `ExpedienteScopeError`. Modelos sin `company_id` (`ir.*`, `res.currency`…) y relaciones a modelos fuera del catálogo se rechazan al construir.
+- Identidad: solo `OdooReadIdentity("servicios_centrales", "monitor")`, de solo lectura. Celdas `pbs` y `room_service` denegadas. La preparación de borradores usa otra identidad Odoo (canal de borradores existente y E4) que no pasa por este adaptador.
 
 ## Registro LLM (`llm.py`) — fuente única de nombres de modelo
 - Tiers: `gemini_flash`, `gemini_flash_lite`, `gemini_pro`, `imagen`, `gemini_embedding`, `claude_sonnet`, `claude_opus`, `claude_haiku`, `gpt_quality`, `gpt_fast`, `grok_fast`, `grok_quality` → `get_model(tier)`. Los ids concretos viven SOLO en `_DEFAULTS` / `_ROUTER_SLUGS` de `llm.py` (no copiarlos aquí); `provider_of()` devuelve `gemini` | `anthropic` | `openai` | `xai`.
