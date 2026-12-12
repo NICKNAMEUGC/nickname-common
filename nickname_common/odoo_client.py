@@ -36,6 +36,10 @@ class OdooAuthenticationError(Exception):
     """
 
 
+class OdooSafeReadError(Exception):
+    """Fallo de la ruta de lectura segura: mensaje estático, sin detalle del servidor ni de la red."""
+
+
 # --- Transports con timeout ---
 
 class _TimeoutSafeTransport(xmlrpc.client.SafeTransport):
@@ -130,9 +134,20 @@ class OdooService:
         """True si el circuit breaker está cerrado."""
         return time.time() >= self._circuit_open_until
 
-    def _open_circuit(self, error: Exception):
-        """Abre el circuit breaker tras un fallo de conexión."""
+    def _open_circuit(self, error: Exception, safe: bool = False):
+        """Abre el circuit breaker tras un fallo de conexión.
+
+        ``safe=True`` (solo la ruta de lectura opt-in) no guarda ni loggea el
+        texto del error: puede traer detalle no confiable.
+        """
         self._circuit_open_until = time.time() + CIRCUIT_BREAKER_TIMEOUT
+        if safe:
+            self._last_error = "fallo de transporte (detalle omitido)"
+            log.warning(
+                f"[CIRCUIT-BREAKER] Odoo inaccesible — circuito abierto "
+                f"{CIRCUIT_BREAKER_TIMEOUT}s (detalle omitido)"
+            )
+            return
         self._last_error = str(error)
         log.warning(
             f"[CIRCUIT-BREAKER] Odoo inaccesible — circuito abierto "
@@ -191,6 +206,44 @@ class OdooService:
         except (ConnectionError, TimeoutError, OSError, xmlrpc.client.ProtocolError) as e:
             self._open_circuit(e)
             raise
+
+    def execute_read_safe(self, model: str, args: list, kwargs: Dict) -> Any:
+        """``search_read`` con salida segura, para la ruta de lectura opt-in.
+
+        Mismo lock, breaker y transporte que ``execute``, pero ningún texto del
+        servidor o de la red llega a un log, a ``_last_error`` ni a la
+        excepción (``OdooSafeReadError``, sin causa ni contexto encadenados).
+        No cambia ``execute`` ni sus callers.
+        """
+        if not self.is_available:
+            raise OdooSafeReadError("Odoo no disponible (circuit breaker abierto)")
+        reason = None
+        try:
+            with self._lock:
+                result = self.models.execute_kw(
+                    self.db, self.uid, self.api_key, model, "search_read", list(args), dict(kwargs)
+                )
+        except xmlrpc.client.Fault as e:
+            if e.faultCode in {1, 3} or "access denied" in str(e.faultString).lower():
+                with self._lock:
+                    self._uid = None
+                log.warning("[ODOO] Fault de autenticación en lectura segura — UID invalidado")
+            else:
+                log.error("[ODOO] xmlrpc.Fault en lectura segura (detalle omitido)")
+            reason = "Odoo rechazó la lectura"
+        except OdooAuthenticationError:
+            log.error("[ODOO] AUTH FAILED en lectura segura (detalle omitido)")
+            reason = "Odoo: autenticación fallida"
+        except (ConnectionError, TimeoutError, OSError, xmlrpc.client.ProtocolError):
+            self._open_circuit(None, safe=True)
+            reason = "Odoo inaccesible"
+        except Exception:
+            log.error("[ODOO] error inesperado en lectura segura (detalle omitido)")
+            reason = "Odoo: error en la lectura"
+        if reason is not None:
+            raise OdooSafeReadError(reason)  # fuera del except: sin __context__
+        self._close_circuit()
+        return result
 
     def execute_with_context(self, model: str, method: str, args: list,
                              context: Optional[Dict] = None) -> Any:

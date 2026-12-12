@@ -18,20 +18,23 @@ lock, XML-RPC) y además:
   de IDs y compañía. El llamante no elige método, context ni sudo.
 - Modelos, campos y relaciones salen de un catálogo fijado por el runtime
   (configuración de confianza), nunca del payload del caso.
-- Cada registro devuelto debe traer todos los campos pedidos, sin IDs
+- Cada registro devuelto lleva solo ``id`` y los campos autorizados pedidos (se
+  descartan columnas añadidas por el servidor), sin IDs
   duplicados, y ``company_id`` igual al del expediente. Cada Many2one / x2many
   del catálogo se comprueba contra su modelo destino con el mismo dominio y
   context. Una referencia cruzada, omitida, ajena o no verificable falla
   cerrado con ``ExpedienteScopeError``.
 
 Los errores llevan razones estáticas y nombres de modelo/campo del catálogo;
-nunca valores de dominio, de respuesta, IDs ni la entrada del llamante.
+nunca valores de dominio, de respuesta, IDs ni la entrada del llamante. Los
+fallos de Odoo o de red salen por ``OdooService.execute_read_safe`` (mismo lock
+y breaker, sin texto del servidor en logs, ``_last_error`` ni excepciones).
 
 Fuera de esta versión, sin atestación: modelos sin ``company_id``, registros
 compartidos (``company_id=False``) y relaciones a modelos globales. Se
 rechazan; nunca se tratan como compartidos.
 
-Identidades: solo se acepta la identidad ``monitor`` de servicios centrales,
+Identidades: solo se acepta la identidad ``monitor`` de la celda ``joquetey_shared``,
 de solo lectura. La preparación de borradores usa una identidad Odoo distinta
 (canal de borradores existente y E4) que no pasa por aquí. El runtime inyecta
 el ``OdooService`` ya construido con la credencial del monitor; este módulo no
@@ -40,7 +43,7 @@ lee credenciales del entorno ni provisiona o rota nada.
 Uso:
     from nickname_common.odoo_expediente import (
         ExpedienteCatalog, ExpedienteReader, ModelSpec, OdooReadIdentity,
-        ROLE_MONITOR, SERVICIOS_CENTRALES,
+        JOQUETEY_SHARED, ROLE_MONITOR,
     )
     catalog = ExpedienteCatalog({
         "account.move": ModelSpec(("name", "line_ids"), x2many={"line_ids": "account.move.line"}),
@@ -48,7 +51,7 @@ Uso:
     })
     reader = ExpedienteReader(
         odoo_monitor,  # OdooService inyectado por el runtime
-        identity=OdooReadIdentity(SERVICIOS_CENTRALES, ROLE_MONITOR),
+        identity=OdooReadIdentity(JOQUETEY_SHARED, ROLE_MONITOR),
         catalog=catalog,
         allowed_company_ids=[2, 12],
     )
@@ -61,7 +64,7 @@ from typing import Dict, Iterable, List, Mapping, Optional
 
 from nickname_common.odoo_client import OdooService
 
-SERVICIOS_CENTRALES = "servicios_centrales"
+JOQUETEY_SHARED = "joquetey_shared"  # slug canónico de la celda compartida
 ROLE_MONITOR = "monitor"
 
 # Celdas con aislamiento propio: nunca usan este adaptador compartido.
@@ -194,9 +197,9 @@ class ExpedienteReader:
             raise ExpedienteScopeError("se requiere una OdooReadIdentity")
         if identity.cell in DENIED_CELLS:
             raise ExpedienteScopeError("celda denegada: no usa este adaptador compartido")
-        if identity.cell != SERVICIOS_CENTRALES or identity.role != ROLE_MONITOR:
+        if identity.cell != JOQUETEY_SHARED or identity.role != ROLE_MONITOR:
             raise ExpedienteScopeError(
-                "identidad no admitida: solo el monitor (lectura) de servicios centrales; "
+                "identidad no admitida: solo el monitor (lectura) de la celda joquetey_shared; "
                 "los borradores usan su propia identidad"
             )
         allowed = list(allowed_company_ids)
@@ -263,13 +266,16 @@ class ExpedienteReader:
         kwargs = {"fields": fields, "context": {"allowed_company_ids": [cid]}}
         if limit is not None:
             kwargs["limit"] = limit
-        records = self._service.execute(model, "search_read", domain, **kwargs)
+        # Ruta segura: ningún texto del servidor o de la red llega a logs ni excepciones.
+        records = self._service.execute_read_safe(model, [domain], kwargs)
         if not isinstance(records, list):
             raise ExpedienteScopeError(f"{model}: respuesta no verificable")
         seen = set()
-        for rec in records:
+        for i, rec in enumerate(records):
             if not isinstance(rec, dict) or not _is_id(rec.get("id")):
                 raise ExpedienteScopeError(f"{model}: registro sin id verificable")
+            # Solo id y los campos autorizados pedidos: el servidor puede añadir columnas.
+            rec = records[i] = {k: v for k, v in rec.items() if k == "id" or k in fields}
             if rec["id"] in seen:
                 raise ExpedienteScopeError(f"{model}: IDs duplicados en la respuesta")
             seen.add(rec["id"])

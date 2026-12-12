@@ -7,15 +7,18 @@ la forma del dominio enviado.
 """
 
 import copy
+import logging
 import threading
+import xmlrpc.client
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from nickname_common.odoo_client import OdooService
+from nickname_common import odoo_client
+from nickname_common.odoo_client import OdooSafeReadError, OdooService
 from nickname_common.odoo_expediente import (
     ROLE_MONITOR,
-    SERVICIOS_CENTRALES,
+    JOQUETEY_SHARED,
     ExpedienteCatalog,
     ExpedienteReader,
     ExpedienteScopeError,
@@ -85,9 +88,10 @@ class FakeOdoo:
     altera la respuesta ya formada (campos omitidos, duplicados, IDs ajenos).
     """
 
-    def __init__(self, leak_company=False, tamper=None):
+    def __init__(self, leak_company=False, tamper=None, raises=None):
         self.leak_company = leak_company
         self.tamper = tamper
+        self.raises = raises
         self.calls = []
         self._lock = threading.Lock()
 
@@ -95,6 +99,8 @@ class FakeOdoo:
         with self._lock:
             self.calls.append((model, method, copy.deepcopy(args), copy.deepcopy(kwargs)))
         assert method == "search_read"
+        if self.raises:
+            raise self.raises
         rows = [r for r in RECORDS[model] if _match(args[0], r, self.leak_company)]
         out = []
         for r in rows[: kwargs.get("limit")]:
@@ -117,7 +123,7 @@ def _service(fake):
 def _reader(fake, allowed=(2, 12)):
     return ExpedienteReader(
         _service(fake),
-        identity=OdooReadIdentity(SERVICIOS_CENTRALES, ROLE_MONITOR),
+        identity=OdooReadIdentity(JOQUETEY_SHARED, ROLE_MONITOR),
         catalog=CATALOG,
         allowed_company_ids=allowed,
     )
@@ -335,7 +341,7 @@ def test_llamador_no_elige_metodo_ni_context_ni_sudo():
 @pytest.mark.parametrize("identity, motivo", [
     (OdooReadIdentity("pbs", ROLE_MONITOR), "celda denegada"),
     (OdooReadIdentity("room_service", ROLE_MONITOR), "celda denegada"),
-    (OdooReadIdentity(SERVICIOS_CENTRALES, "borradores"), "identidad no admitida"),
+    (OdooReadIdentity(JOQUETEY_SHARED, "borradores"), "identidad no admitida"),
     (OdooReadIdentity("personal", ROLE_MONITOR), "identidad no admitida"),
 ])
 def test_identidades_ajenas_al_monitor_central_denegadas(identity, motivo):
@@ -370,3 +376,105 @@ def test_modelo_o_campo_fuera_del_catalogo():
     with pytest.raises(ExpedienteScopeError):
         reader.search_read(2, "account.move", fields=["x_secreto"])
     assert fake.calls == []
+
+
+def test_respuesta_solo_lleva_id_y_campos_autorizados_pedidos():
+    def con_columnas_extra(model, out):
+        return [{**r, "x_secreto": "z", "create_uid": [1, "admin"]} for r in out]
+
+    recs = _reader(FakeOdoo(tamper=con_columnas_extra)).read(2, "account.move.line", [11], fields=["name"])
+    assert recs == [{"id": 11, "name": "L1", "company_id": [2, "#2"]}]
+    recs = _reader(FakeOdoo(tamper=con_columnas_extra)).search_read(2, "account.move.line")
+    assert set(recs[0]) == {"id", "name", "move_id", "company_id"}
+
+
+MARKER = "MARCADOR-no-confiable-9042"
+
+
+@pytest.fixture
+def salida_de_logs():
+    """El logger del cliente no propaga (caplog no lo ve): se le engancha un handler."""
+    lineas = []
+
+    class _H(logging.Handler):
+        def emit(self, record):
+            lineas.append(record.getMessage())
+
+    handler = _H()
+    odoo_client.log.addHandler(handler)
+    yield lineas
+    odoo_client.log.removeHandler(handler)
+
+
+def _sin_rastro(exc, lineas, service):
+    assert exc.__cause__ is None and exc.__context__ is None
+    assert MARKER not in str(exc) and MARKER not in repr(exc) and MARKER not in repr(exc.args)
+    assert all(MARKER not in linea for linea in lineas)
+    assert MARKER not in str(service._last_error)
+
+
+@pytest.mark.parametrize("fault", [
+    xmlrpc.client.Fault(2, MARKER),           # rechazo normal
+    xmlrpc.client.Fault(1, MARKER),           # fallo de auth: invalida el UID
+    xmlrpc.client.Fault(2, "Access Denied " + MARKER),
+])
+def test_fault_de_odoo_no_filtra_detalle(fault, salida_de_logs):
+    reader = _reader(FakeOdoo(raises=fault))
+    with pytest.raises(OdooSafeReadError) as exc:
+        reader.search_read(2, "account.move")
+    _sin_rastro(exc.value, salida_de_logs, reader._service)
+    assert reader._service.is_available  # un Fault no abre el breaker
+
+
+@pytest.mark.parametrize("error", [
+    ConnectionError(MARKER), TimeoutError(MARKER), OSError(MARKER),
+    xmlrpc.client.ProtocolError(MARKER, 502, MARKER, {}),
+    RuntimeError(MARKER),
+])
+def test_fallo_de_red_no_filtra_detalle_ni_en_la_relectura_del_breaker(error, salida_de_logs):
+    fake = FakeOdoo(raises=error)
+    reader = _reader(fake)
+    service = reader._service
+    with pytest.raises(OdooSafeReadError) as exc:
+        reader.search_read(2, "account.move")
+    _sin_rastro(exc.value, salida_de_logs, service)
+
+    if isinstance(error, RuntimeError):
+        return  # error inesperado: no abre el breaker
+    assert not service.is_available
+    llamadas = len(fake.calls)
+    with pytest.raises(OdooSafeReadError, match="circuit breaker abierto") as exc2:  # relectura con breaker abierto
+        reader.search_read(2, "account.move")
+    _sin_rastro(exc2.value, salida_de_logs, service)
+    assert len(fake.calls) == llamadas  # el breaker evita la segunda llamada
+    assert MARKER not in str(service.test_connection())
+
+
+def test_fallo_de_autenticacion_inicial_no_filtra_detalle(salida_de_logs):
+    service = _service(FakeOdoo())
+    service._uid = None
+    proxy = type("P", (), {"authenticate": lambda self, *a: (_ for _ in ()).throw(OSError(MARKER))})()
+    reader = ExpedienteReader(service, identity=OdooReadIdentity(JOQUETEY_SHARED, ROLE_MONITOR),
+                              catalog=CATALOG, allowed_company_ids=[2])
+    original = odoo_client._make_proxy
+    odoo_client._make_proxy = lambda url: proxy
+    try:
+        with pytest.raises(OdooSafeReadError) as exc:
+            reader.search_read(2, "account.move")
+    finally:
+        odoo_client._make_proxy = original
+    _sin_rastro(exc.value, salida_de_logs, service)
+
+
+def test_ruta_legacy_conserva_su_salida():
+    service = _service(FakeOdoo(raises=OSError(MARKER)))
+    with pytest.raises(OSError, match=MARKER):
+        service.execute("account.move", "search_read", [])
+    assert MARKER in service._last_error  # legacy sin cambios
+
+
+def test_slug_canonico_de_identidad():
+    assert JOQUETEY_SHARED == "joquetey_shared"
+    with pytest.raises(ExpedienteScopeError, match="identidad no admitida"):
+        ExpedienteReader(_service(FakeOdoo()), identity=OdooReadIdentity("servicios_centrales", ROLE_MONITOR),
+                         catalog=CATALOG, allowed_company_ids=[2])
