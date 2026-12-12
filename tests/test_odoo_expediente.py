@@ -79,11 +79,15 @@ def _match(domain, rec, leak_company):
 
 
 class FakeOdoo:
-    """`execute_kw` en memoria; `leak_company` simula un servidor que ignora la compañía."""
+    """`execute_kw` en memoria.
 
-    def __init__(self, leak_company=False, drop_fields=()):
+    `leak_company` simula un servidor que ignora la compañía; `tamper(model, out)`
+    altera la respuesta ya formada (campos omitidos, duplicados, IDs ajenos).
+    """
+
+    def __init__(self, leak_company=False, tamper=None):
         self.leak_company = leak_company
-        self.drop_fields = set(drop_fields)
+        self.tamper = tamper
         self.calls = []
         self._lock = threading.Lock()
 
@@ -96,11 +100,10 @@ class FakeOdoo:
         for r in rows[: kwargs.get("limit")]:
             rec = {"id": r["id"]}
             for f in kwargs["fields"]:
-                if f in r and f not in self.drop_fields:
-                    v = r[f]
-                    rec[f] = ([v, f"#{v}"] if v else False) if f in M2O else v
+                v = r[f]
+                rec[f] = ([v, f"#{v}"] if v else False) if f in M2O else v
             out.append(rec)
-        return out
+        return self.tamper(model, out) if self.tamper else out
 
 
 def _service(fake):
@@ -120,6 +123,14 @@ def _reader(fake, allowed=(2, 12)):
     )
 
 
+def _drop(field):
+    return lambda model, out: [{k: v for k, v in r.items() if k != field} for r in out]
+
+
+def _only(target, fn):
+    return lambda model, out: fn(out) if model == target else out
+
+
 def test_fuerza_dominio_y_context_de_compania():
     fake = FakeOdoo()
     recs = _reader(fake).search_read(2, "account.move", [["name", "=", "F1"]], fields=["name"])
@@ -133,7 +144,7 @@ def test_fuerza_dominio_y_context_de_compania():
 
 
 def test_resultado_de_otra_compania_falla_cerrado():
-    with pytest.raises(ExpedienteScopeError, match="distinto del expediente 2"):
+    with pytest.raises(ExpedienteScopeError, match="company_id devuelto distinto del expediente"):
         _reader(FakeOdoo(leak_company=True)).search_read(2, "account.move", [["name", "=", "F2"]], fields=["name"])
 
 
@@ -168,7 +179,7 @@ def test_dominio_malformado_o_fuera_de_catalogo_se_rechaza_sin_rpc(domain):
     assert fake.calls == []
 
 
-@pytest.mark.parametrize("company_id", [True, 2.0, "2", 0, -2, None, [2], 3, 8])
+@pytest.mark.parametrize("company_id", [True, 2.0, "2", 0, -2, None, [2], 3, 8, 14])
 def test_compania_malformada_o_no_permitida(company_id):
     fake = FakeOdoo()
     reader = _reader(fake)
@@ -179,13 +190,28 @@ def test_compania_malformada_o_no_permitida(company_id):
     assert fake.calls == []
 
 
+@pytest.mark.parametrize("company_id", [8, 14])
+def test_room_service_y_pbs_denegadas_aunque_figuren_como_permitidas(company_id):
+    with pytest.raises(ExpedienteScopeError, match="compañías denegadas"):
+        _reader(FakeOdoo(), allowed=[2, company_id])
+
+    fake = FakeOdoo()
+    reader = _reader(fake)
+    reader._allowed = frozenset({2, 8, 14})  # aunque la lista se manipule tras construir
+    with pytest.raises(ExpedienteScopeError, match="no permitido"):
+        reader.search_read(company_id, "account.move")
+    with pytest.raises(ExpedienteScopeError, match="no permitido"):
+        reader.read(company_id, "account.move", [1])
+    assert fake.calls == []
+
+
 def test_relacion_x2many_cruzada_falla_cerrado():
-    with pytest.raises(ExpedienteScopeError, match="account.move.line fuera del expediente 2"):
+    with pytest.raises(ExpedienteScopeError, match="relación hacia account.move.line"):
         _reader(FakeOdoo()).read(2, "account.move", [3])
 
 
 def test_relacion_many2one_compartida_no_se_trata_como_compartida():
-    with pytest.raises(ExpedienteScopeError, match="res.partner fuera del expediente 2"):
+    with pytest.raises(ExpedienteScopeError, match="relación hacia res.partner"):
         _reader(FakeOdoo()).read(2, "account.move", [4])
 
 
@@ -200,10 +226,25 @@ def test_relacion_valida_se_verifica_con_mismo_dominio_y_context():
     assert kwargs == {"fields": ["company_id"], "context": {"allowed_company_ids": [2]}}
 
 
-@pytest.mark.parametrize("dropped", ["line_ids", "company_id"])
-def test_relacion_o_compania_omitida_falla_cerrado(dropped):
-    with pytest.raises(ExpedienteScopeError, match="omitida|sin company_id"):
-        _reader(FakeOdoo(drop_fields=[dropped])).read(2, "account.move", [1])
+@pytest.mark.parametrize("dropped", ["name", "line_ids", "company_id"])
+def test_campo_pedido_omitido_en_respuesta_falla_cerrado(dropped):
+    with pytest.raises(ExpedienteScopeError, match=f"account.move.{dropped}: campo pedido y omitido"):
+        _reader(FakeOdoo(tamper=_drop(dropped))).read(2, "account.move", [1])
+
+
+def test_ids_duplicados_en_respuesta_fallan_cerrado():
+    fake = FakeOdoo(tamper=lambda model, out: out + out[:1])
+    with pytest.raises(ExpedienteScopeError, match="account.move: IDs duplicados"):
+        _reader(fake).search_read(2, "account.move", [["name", "=", "F1"]], fields=["name"])
+
+
+@pytest.mark.parametrize("tamper, motivo", [
+    (_only("account.move.line", lambda out: out + out[:1]), "account.move.line: IDs duplicados"),
+    (_only("account.move.line", lambda out: out + [{"id": 99, "company_id": [2, "#2"]}]), "relación hacia"),
+])
+def test_busqueda_de_relacion_con_ids_duplicados_o_ajenos_falla_cerrado(tamper, motivo):
+    with pytest.raises(ExpedienteScopeError, match=motivo):
+        _reader(FakeOdoo(tamper=tamper)).read(2, "account.move", [1])
 
 
 def test_read_por_ids_es_search_read_con_ids_y_compania():
@@ -218,7 +259,7 @@ def test_read_por_ids_es_search_read_con_ids_y_compania():
 
 
 def test_read_por_ids_con_id_de_otra_compania_falla_cerrado():
-    with pytest.raises(ExpedienteScopeError, match=r"IDs fuera del expediente 2 .*\[2\]"):
+    with pytest.raises(ExpedienteScopeError, match="account.move: IDs ajenos"):
         _reader(FakeOdoo()).read(2, "account.move", [1, 2], fields=["name"])
 
 
@@ -226,6 +267,42 @@ def test_read_por_ids_con_id_de_otra_compania_falla_cerrado():
 def test_read_por_ids_malformados(ids):
     with pytest.raises(ExpedienteScopeError):
         _reader(FakeOdoo()).read(2, "account.move", ids)
+
+
+SENTINEL = "SECRETO-7731"
+
+
+@pytest.mark.parametrize("provoca", [
+    lambda r: r.search_read(2, "account.move", ["|", ["name", "=", SENTINEL]]),
+    lambda r: r.search_read(2, "account.move", [[SENTINEL, "=", 1]]),
+    lambda r: r.search_read(2, "account.move", fields=[SENTINEL]),
+    lambda r: r.search_read(SENTINEL, "account.move"),
+    lambda r: r.search_read(2, SENTINEL),
+    lambda r: r.read(2, "account.move", [SENTINEL]),
+    lambda r: r.read(2, "account.move", [7731]),
+    lambda r: ExpedienteReader(r._service, identity=OdooReadIdentity(SENTINEL, ROLE_MONITOR),
+                               catalog=CATALOG, allowed_company_ids=[2]),
+])
+def test_errores_de_entrada_no_citan_valores(provoca):
+    with pytest.raises(ExpedienteScopeError) as exc:
+        provoca(_reader(FakeOdoo()))
+    assert SENTINEL not in str(exc.value) and "7731" not in str(exc.value)
+
+
+@pytest.mark.parametrize("tamper", [
+    lambda model, out: [{**r, "company_id": [12, SENTINEL]} for r in out],
+    _only("account.move", lambda out: [{**r, "partner_id": [SENTINEL]} for r in out]),
+])
+def test_errores_de_respuesta_no_citan_valores(tamper):
+    with pytest.raises(ExpedienteScopeError) as exc:
+        _reader(FakeOdoo(tamper=tamper)).read(2, "account.move", [1])
+    assert SENTINEL not in str(exc.value) and "12" not in str(exc.value)
+
+
+def test_relacion_cruzada_no_cita_ids_ni_compania():
+    with pytest.raises(ExpedienteScopeError) as exc:
+        _reader(FakeOdoo()).read(2, "account.move", [3])
+    assert not any(ch.isdigit() for ch in str(exc.value))
 
 
 def test_llamadas_concurrentes_alternadas_no_comparten_compania():
@@ -256,18 +333,18 @@ def test_llamador_no_elige_metodo_ni_context_ni_sudo():
 
 
 @pytest.mark.parametrize("identity, motivo", [
-    (OdooReadIdentity("pbs", ROLE_MONITOR), "no usa este adaptador compartido"),
-    (OdooReadIdentity("room_service", ROLE_MONITOR), "no usa este adaptador compartido"),
-    (OdooReadIdentity(SERVICIOS_CENTRALES, "borradores"), "solo el monitor"),
-    (OdooReadIdentity("personal", ROLE_MONITOR), "solo el monitor"),
+    (OdooReadIdentity("pbs", ROLE_MONITOR), "celda denegada"),
+    (OdooReadIdentity("room_service", ROLE_MONITOR), "celda denegada"),
+    (OdooReadIdentity(SERVICIOS_CENTRALES, "borradores"), "identidad no admitida"),
+    (OdooReadIdentity("personal", ROLE_MONITOR), "identidad no admitida"),
 ])
 def test_identidades_ajenas_al_monitor_central_denegadas(identity, motivo):
     with pytest.raises(ExpedienteScopeError, match=motivo):
         ExpedienteReader(_service(FakeOdoo()), identity=identity, catalog=CATALOG, allowed_company_ids=[2])
 
 
-@pytest.mark.parametrize("allowed", [[], [8], [2, 8], [True], [2.0]])
-def test_lista_permitida_sin_defecto_ni_room_service(allowed):
+@pytest.mark.parametrize("allowed", [[], [8], [14], [2, 8], [12, 14], [True], [2.0]])
+def test_lista_permitida_sin_defecto_ni_room_service_ni_pbs(allowed):
     with pytest.raises(ExpedienteScopeError):
         _reader(FakeOdoo(), allowed=allowed)
 

@@ -8,8 +8,8 @@ lock, XML-RPC) y además:
 
 - Parte del ``company_id`` del expediente, explícito en cada llamada: entero
   real positivo y miembro de la lista permitida que fija el runtime. No hay
-  compañía por defecto, y ROOM SERVICE (company 8) y la celda PBS no se sirven
-  desde este adaptador compartido.
+  compañía por defecto, y ROOM SERVICE (company 8) y PBS (company 14) se
+  deniegan siempre, aunque figuren en la lista permitida.
 - Fuerza el dominio ``['&', ['company_id', '=', cid], <dominio del llamante>]``
   y el context ``{'allowed_company_ids': [cid]}``, nuevos en cada llamada. El
   dominio del llamante se valida como UNA expresión completa, así que ni un OR
@@ -18,10 +18,14 @@ lock, XML-RPC) y además:
   de IDs y compañía. El llamante no elige método, context ni sudo.
 - Modelos, campos y relaciones salen de un catálogo fijado por el runtime
   (configuración de confianza), nunca del payload del caso.
-- Cada registro devuelto debe traer ``company_id`` igual al del expediente, y
-  cada Many2one / x2many del catálogo se comprueba contra su modelo destino
-  con el mismo dominio y context. Una referencia cruzada, omitida o no
-  verificable falla cerrado con ``ExpedienteScopeError``.
+- Cada registro devuelto debe traer todos los campos pedidos, sin IDs
+  duplicados, y ``company_id`` igual al del expediente. Cada Many2one / x2many
+  del catálogo se comprueba contra su modelo destino con el mismo dominio y
+  context. Una referencia cruzada, omitida, ajena o no verificable falla
+  cerrado con ``ExpedienteScopeError``.
+
+Los errores llevan razones estáticas y nombres de modelo/campo del catálogo;
+nunca valores de dominio, de respuesta, IDs ni la entrada del llamante.
 
 Fuera de esta versión, sin atestación: modelos sin ``company_id``, registros
 compartidos (``company_id=False``) y relaciones a modelos globales. Se
@@ -62,9 +66,9 @@ ROLE_MONITOR = "monitor"
 
 # Celdas con aislamiento propio: nunca usan este adaptador compartido.
 DENIED_CELLS = frozenset({"pbs", "room_service"})
-# ROOM SERVICE PIZZERIAS SL. (.ag/odoo_reference.md §2). PBS no tiene company_id
-# documentado: queda fuera porque la lista permitida es explícita.
-DENIED_COMPANY_IDS = frozenset({8})
+# Sus compañías, denegadas siempre: ROOM SERVICE PIZZERIAS SL. = 8
+# (.ag/odoo_reference.md §2) y PBS = 14 (organization_map.yaml, Apps Config @36576999).
+DENIED_COMPANY_IDS = frozenset({8, 14})
 
 # Modelos sin company_id: fuera de esta versión sin atestación.
 _GLOBAL_MODELS = frozenset({
@@ -102,12 +106,13 @@ def _is_id(value) -> bool:
 
 
 def _check_ids(ids, what: str, allow_empty: bool = False) -> set:
+    """``what`` es un nombre del catálogo: los IDs no se citan en el error."""
     if isinstance(ids, (str, bytes)) or not isinstance(ids, (list, tuple)):
-        raise ExpedienteScopeError(f"{what}: se esperaba una lista de IDs: {ids!r}")
+        raise ExpedienteScopeError(f"{what}: se esperaba una lista de IDs")
     if not ids and not allow_empty:
         raise ExpedienteScopeError(f"{what}: lista de IDs vacía")
     if not all(_is_id(i) for i in ids):
-        raise ExpedienteScopeError(f"{what}: IDs malformados: {ids!r}")
+        raise ExpedienteScopeError(f"{what}: IDs malformados")
     return set(ids)
 
 
@@ -127,31 +132,31 @@ class ExpedienteCatalog:
         specs = {}
         for name, spec in models.items():
             if not isinstance(name, str) or not name or name.startswith("ir.") or name in _GLOBAL_MODELS:
-                raise ExpedienteScopeError(f"modelo global o sin company_id, fuera de esta versión: {name!r}")
+                raise ExpedienteScopeError("modelo global, sin company_id o malformado: fuera de esta versión")
             fields = tuple(spec.fields)
             if not all(isinstance(f, str) and f and "." not in f for f in fields):
-                raise ExpedienteScopeError(f"{name}: campos malformados: {fields!r}")
+                raise ExpedienteScopeError(f"{name}: campos malformados")
             relations = {**spec.many2one, **spec.x2many}
             if len(relations) != len(spec.many2one) + len(spec.x2many) or "company_id" in relations:
                 raise ExpedienteScopeError(f"{name}: relaciones duplicadas o sobre company_id")
             for rel, target in relations.items():
                 if rel not in fields:
-                    raise ExpedienteScopeError(f"{name}.{rel}: relación no declarada en fields")
+                    raise ExpedienteScopeError(f"{name}: relación no declarada en fields")
                 if target not in models:
-                    raise ExpedienteScopeError(f"{name}.{rel} → {target}: modelo destino sin atestar en el catálogo")
+                    raise ExpedienteScopeError(f"{name}.{rel}: modelo destino sin atestar en el catálogo")
             specs[name] = ModelSpec(fields, MappingProxyType(dict(spec.many2one)), MappingProxyType(dict(spec.x2many)))
         self._models = MappingProxyType(specs)
 
     def spec(self, model: str) -> ModelSpec:
         if not isinstance(model, str) or model not in self._models:
-            raise ExpedienteScopeError(f"modelo fuera del catálogo: {model!r}")
+            raise ExpedienteScopeError("modelo fuera del catálogo")
         return self._models[model]
 
 
 def _single_expression(domain, spec: ModelSpec) -> list:
     """Valida el dominio del llamante y lo devuelve como UNA expresión prefija."""
     if isinstance(domain, (str, bytes)) or not isinstance(domain, (list, tuple)):
-        raise ExpedienteScopeError(f"dominio malformado: {domain!r}")
+        raise ExpedienteScopeError("dominio malformado")
     allowed = set(spec.fields) | {"id", "company_id"}
     out, roots, owed = [], 0, 0
     for term in domain:
@@ -160,19 +165,19 @@ def _single_expression(domain, spec: ModelSpec) -> list:
             owed = 1
         if isinstance(term, str):
             if term not in ("&", "|", "!"):
-                raise ExpedienteScopeError(f"operador de dominio no admitido: {term!r}")
+                raise ExpedienteScopeError("operador de dominio no admitido")
             owed += term != "!"
             out.append(term)
             continue
         if not isinstance(term, (list, tuple)) or len(term) != 3:
-            raise ExpedienteScopeError(f"hoja de dominio malformada: {term!r}")
+            raise ExpedienteScopeError("hoja de dominio malformada")
         fname, op, value = term
         if fname not in allowed or op not in _LEAF_OPERATORS:
-            raise ExpedienteScopeError(f"hoja de dominio fuera del catálogo: {term!r}")
+            raise ExpedienteScopeError("hoja de dominio fuera del catálogo")
         out.append([fname, op, value])
         owed -= 1
     if owed:
-        raise ExpedienteScopeError(f"dominio incompleto (operador sin operandos): {domain!r}")
+        raise ExpedienteScopeError("dominio incompleto (operador sin operandos)")
     return ["&"] * (roots - 1) + out
 
 
@@ -188,17 +193,17 @@ class ExpedienteReader:
         if not isinstance(identity, OdooReadIdentity):
             raise ExpedienteScopeError("se requiere una OdooReadIdentity")
         if identity.cell in DENIED_CELLS:
-            raise ExpedienteScopeError(f"la celda {identity.cell!r} no usa este adaptador compartido")
+            raise ExpedienteScopeError("celda denegada: no usa este adaptador compartido")
         if identity.cell != SERVICIOS_CENTRALES or identity.role != ROLE_MONITOR:
             raise ExpedienteScopeError(
-                f"identidad {identity!r} no admitida: solo el monitor (lectura) de servicios "
-                "centrales; los borradores usan su propia identidad"
+                "identidad no admitida: solo el monitor (lectura) de servicios centrales; "
+                "los borradores usan su propia identidad"
             )
         allowed = list(allowed_company_ids)
         if not allowed or not all(_is_id(c) for c in allowed):
-            raise ExpedienteScopeError(f"allowed_company_ids vacío o malformado: {allowed!r}")
+            raise ExpedienteScopeError("allowed_company_ids vacío o malformado")
         if DENIED_COMPANY_IDS & set(allowed):
-            raise ExpedienteScopeError(f"compañías denegadas en este adaptador: {sorted(DENIED_COMPANY_IDS & set(allowed))}")
+            raise ExpedienteScopeError("allowed_company_ids incluye compañías denegadas en este adaptador")
         self._service = service
         self._catalog = catalog
         self._allowed = frozenset(allowed)
@@ -209,10 +214,10 @@ class ExpedienteReader:
         spec = self._catalog.spec(model)
         caller = _single_expression(domain, spec)
         if limit is not None and not _is_id(limit):
-            raise ExpedienteScopeError(f"limit malformado: {limit!r}")
+            raise ExpedienteScopeError("limit malformado")
         names = self._fields(spec, fields)
         records = self._rpc(cid, model, caller, names, limit)
-        self._check_relations(cid, spec, names, records)
+        self._check_relations(cid, model, spec, names, records)
         return records
 
     def read(self, company_id: int, model: str, ids, fields=None) -> List[Dict]:
@@ -223,18 +228,16 @@ class ExpedienteReader:
         names = self._fields(spec, fields)
         records = self._rpc(cid, model, [["id", "in", sorted(wanted)]], names)
         if {r["id"] for r in records} != wanted:
-            raise ExpedienteScopeError(
-                f"{model}: IDs fuera del expediente {cid} o inexistentes: "
-                f"{sorted(wanted - {r['id'] for r in records})}"
-            )
-        self._check_relations(cid, spec, names, records)
+            raise ExpedienteScopeError(f"{model}: IDs ajenos, fuera del expediente o inexistentes")
+        self._check_relations(cid, model, spec, names, records)
         return records
 
     def _company(self, company_id) -> int:
         if not _is_id(company_id):
-            raise ExpedienteScopeError(f"company_id de expediente malformado: {company_id!r}")
+            raise ExpedienteScopeError("company_id de expediente malformado")
+        # La denegación no depende de la lista permitida.
         if company_id in DENIED_COMPANY_IDS or company_id not in self._allowed:
-            raise ExpedienteScopeError(f"company_id {company_id} no permitido en este adaptador")
+            raise ExpedienteScopeError("company_id de expediente no permitido en este adaptador")
         return company_id
 
     @staticmethod
@@ -243,10 +246,9 @@ class ExpedienteReader:
             names = list(spec.fields)
         else:
             if isinstance(fields, (str, bytes)) or not isinstance(fields, (list, tuple)):
-                raise ExpedienteScopeError(f"fields malformado: {fields!r}")
-            unknown = [f for f in fields if f not in spec.fields and f != "company_id"]
-            if unknown:
-                raise ExpedienteScopeError(f"campos fuera del catálogo: {unknown!r}")
+                raise ExpedienteScopeError("fields malformado")
+            if any(f not in spec.fields and f != "company_id" for f in fields):
+                raise ExpedienteScopeError("campos fuera del catálogo")
             names = list(fields)
         # Siempre se pide company_id: con fields=[] Odoo devolvería todos.
         if "company_id" not in names:
@@ -263,34 +265,36 @@ class ExpedienteReader:
             kwargs["limit"] = limit
         records = self._service.execute(model, "search_read", domain, **kwargs)
         if not isinstance(records, list):
-            raise ExpedienteScopeError(f"{model}: respuesta no verificable: {type(records).__name__}")
+            raise ExpedienteScopeError(f"{model}: respuesta no verificable")
+        seen = set()
         for rec in records:
             if not isinstance(rec, dict) or not _is_id(rec.get("id")):
                 raise ExpedienteScopeError(f"{model}: registro sin id verificable")
-            if "company_id" not in rec:
-                raise ExpedienteScopeError(f"{model} id={rec['id']}: sin company_id, no verificable")
+            if rec["id"] in seen:
+                raise ExpedienteScopeError(f"{model}: IDs duplicados en la respuesta")
+            seen.add(rec["id"])
+            for fname in fields:
+                if fname not in rec:
+                    raise ExpedienteScopeError(f"{model}.{fname}: campo pedido y omitido en la respuesta")
             if _m2o_id(rec["company_id"]) != cid:
-                raise ExpedienteScopeError(
-                    f"{model} id={rec['id']}: company_id {rec['company_id']!r} distinto del expediente {cid}"
-                )
+                raise ExpedienteScopeError(f"{model}: company_id devuelto distinto del expediente")
         return records
 
-    def _check_relations(self, cid: int, spec: ModelSpec, fields: list, records: List[Dict]) -> None:
+    def _check_relations(self, cid: int, model: str, spec: ModelSpec, fields: list,
+                         records: List[Dict]) -> None:
         pending: Dict[str, set] = {}
         for rec in records:
             for fname in fields:
                 target = spec.many2one.get(fname) or spec.x2many.get(fname)
                 if target is None:
                     continue
-                if fname not in rec:
-                    raise ExpedienteScopeError(f"id={rec['id']}.{fname}: relación pedida y omitida en la respuesta")
-                value = rec[fname]
+                value = rec[fname]  # presencia garantizada por _rpc
                 if fname in spec.x2many:
-                    ids = _check_ids(value, f"id={rec['id']}.{fname}", allow_empty=True)
+                    ids = _check_ids(value, f"{model}.{fname}", allow_empty=True)
                 elif value is False:
                     continue
                 elif _m2o_id(value) is None:
-                    raise ExpedienteScopeError(f"id={rec['id']}.{fname}: Many2one no verificable: {value!r}")
+                    raise ExpedienteScopeError(f"{model}.{fname}: Many2one no verificable")
                 else:
                     ids = {_m2o_id(value)}
                 pending.setdefault(target, set()).update(ids)
@@ -298,8 +302,7 @@ class ExpedienteReader:
             if not ids:
                 continue
             found = self._rpc(cid, target, [["id", "in", sorted(ids)]], ["company_id"])
-            missing = ids - {r["id"] for r in found}
-            if missing:
+            if {r["id"] for r in found} != ids:
                 raise ExpedienteScopeError(
-                    f"relación a {target} fuera del expediente {cid} o no verificable: ids {sorted(missing)}"
+                    f"{model}: relación hacia {target} ajena, fuera del expediente o no verificable"
                 )

@@ -9,7 +9,7 @@ presupuesto/observabilidad de gasto LLM (`budget.py`, `cost_catalog.py`,
 `models/llm_usage.py`), huellas de idempotencia (`fingerprint.py`), eval
 harness, activity logging y modelos de datos.
 
-GitHub: https://github.com/NICKNAMEUGC/nickname-common · v0.2.3 · Python >=3.12 · CI: `.github/workflows/verify.yml` (pytest en PR)
+GitHub: https://github.com/NICKNAMEUGC/nickname-common · v0.2.2 · Python >=3.12 · CI: `.github/workflows/verify.yml` (pytest en PR)
 
 ## Reglas del repo
 - Cero dependencias externas (`setup.py` con `install_requires=[]`). Cada agente trae las suyas (Flask, etc.).
@@ -64,9 +64,9 @@ from nickname_common.fingerprint import fingerprint, idempotency_key
 
 ## Expedientes de servicios centrales (`odoo_expediente.py`, opt-in)
 - Envuelve un `OdooService` **inyectado por el runtime** (no lee credenciales del entorno) y reutiliza su `execute`. `OdooService`, `ODOO_COMPANY_ID` y `self.company_id` no cambian para los callers legacy.
-- Cada RPC exige un `company_id` de expediente explícito (int real > 0, en `allowed_company_ids`; sin compañía por defecto; company 8 ROOM SERVICE denegada) y fuerza `['&', ['company_id','=',cid], <dominio del llamante como UNA expresión>]` + context `{'allowed_company_ids': [cid]}`, nuevo en cada llamada. Un OR u operador colgante no relaja la compañía.
+- Cada RPC exige un `company_id` de expediente explícito (int real > 0, en `allowed_company_ids`; sin compañía por defecto; company 8 ROOM SERVICE y 14 PBS denegadas siempre, aunque figuren en la lista) y fuerza `['&', ['company_id','=',cid], <dominio del llamante como UNA expresión>]` + context `{'allowed_company_ids': [cid]}`, nuevo en cada llamada. Un OR u operador colgante no relaja la compañía.
 - Solo `search_read`; `read(ids)` = `search_read` con dominio de IDs y compañía. Sin método, context ni sudo elegibles por el llamante. Hojas de dominio: campos del catálogo, sin rutas con punto ni `any`/`child_of`.
-- Catálogo (`ExpedienteCatalog`) fijado por el runtime: modelos, campos y relaciones Many2one/x2many. Cada registro debe devolver su `company_id`; cada relación se verifica en su modelo destino con el mismo dominio y context. Cruzada, omitida, compartida (`company_id=False`) o no verificable → `ExpedienteScopeError`. Modelos sin `company_id` (`ir.*`, `res.currency`…) y relaciones a modelos fuera del catálogo se rechazan al construir.
+- Catálogo (`ExpedienteCatalog`) fijado por el runtime: modelos, campos y relaciones Many2one/x2many. Cada registro debe devolver todos los campos pedidos y su `company_id`, sin IDs duplicados; cada relación se verifica en su modelo destino con el mismo dominio y context. Cruzada, omitida, ajena, compartida (`company_id=False`) o no verificable → `ExpedienteScopeError`, con razón estática y nombres del catálogo (nunca valores, IDs ni entrada del llamante). Modelos sin `company_id` (`ir.*`, `res.currency`…) y relaciones a modelos fuera del catálogo se rechazan al construir.
 - Identidad: solo `OdooReadIdentity("servicios_centrales", "monitor")`, de solo lectura. Celdas `pbs` y `room_service` denegadas. La preparación de borradores usa otra identidad Odoo (canal de borradores existente y E4) que no pasa por este adaptador.
 
 ## Registro LLM (`llm.py`) — fuente única de nombres de modelo
