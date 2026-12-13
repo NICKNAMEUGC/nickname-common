@@ -176,6 +176,8 @@ def test_filtro_or_no_relaja_la_compania(domain):
     [["partner_id.company_id", "=", 12]],        # recorrido a otro modelo
     [["line_ids", "any", [["company_id", "=", 12]]]],
     [["x_secreto", "=", 1]],                     # campo fuera del catálogo
+    [[["name"], "=", "F1"]],                     # campo de la hoja como lista (no hashable)
+    [["name", ["="], "F1"]],                     # operador de la hoja como lista (no hashable)
     "[('company_id','=',12)]",
 ])
 def test_dominio_malformado_o_fuera_de_catalogo_se_rechaza_sin_rpc(domain):

@@ -175,7 +175,7 @@ def _single_expression(domain, spec: ModelSpec) -> list:
         if not isinstance(term, (list, tuple)) or len(term) != 3:
             raise ExpedienteScopeError("hoja de dominio malformada")
         fname, op, value = term
-        if fname not in allowed or op not in _LEAF_OPERATORS:
+        if not isinstance(fname, str) or not isinstance(op, str) or fname not in allowed or op not in _LEAF_OPERATORS:
             raise ExpedienteScopeError("hoja de dominio fuera del catálogo")
         out.append([fname, op, value])
         owed -= 1
