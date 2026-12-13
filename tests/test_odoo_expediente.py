@@ -34,11 +34,15 @@ RECORDS = {
         {"id": 2, "company_id": 12, "name": "F2", "line_ids": [12], "partner_id": None},
         {"id": 3, "company_id": 2, "name": "F3", "line_ids": [13], "partner_id": None},   # línea de co12
         {"id": 4, "company_id": 2, "name": "F4", "line_ids": [], "partner_id": 50},       # partner compartido
+        {"id": 5, "company_id": 2, "name": "F5", "line_ids": [14], "partner_id": None},   # línea archivada co2
+        {"id": 6, "company_id": 2, "name": "F6", "line_ids": [15], "partner_id": None},   # línea archivada co12
     ],
     "account.move.line": [
         {"id": 11, "company_id": 2, "name": "L1", "move_id": 1},
         {"id": 12, "company_id": 12, "name": "L2", "move_id": 2},
         {"id": 13, "company_id": 12, "name": "L3", "move_id": 3},
+        {"id": 14, "company_id": 2, "name": "L4", "move_id": 5, "active": False},
+        {"id": 15, "company_id": 12, "name": "L5", "move_id": 6, "active": False},
     ],
     "res.partner": [
         {"id": 50, "company_id": None, "name": "Compartido"},
@@ -101,7 +105,10 @@ class FakeOdoo:
         assert method == "search_read"
         if self.raises:
             raise self.raises
-        rows = [r for r in RECORDS[model] if _match(args[0], r, self.leak_company)]
+        # Como Odoo: sin active_test=False se omiten los registros archivados.
+        archived_ok = kwargs.get("context", {}).get("active_test") is False
+        rows = [r for r in RECORDS[model]
+                if _match(args[0], r, self.leak_company) and (archived_ok or r.get("active", True))]
         out = []
         for r in rows[: kwargs.get("limit")]:
             rec = {"id": r["id"]}
@@ -231,7 +238,32 @@ def test_relacion_valida_se_verifica_con_mismo_dominio_y_context():
     model, _, args, kwargs = fake.calls[1]
     assert model == "account.move.line"
     assert args[0] == ["&", ["company_id", "=", 2], ["id", "in", [11]]]
-    assert kwargs == {"fields": ["company_id"], "context": {"allowed_company_ids": [2]}}
+    assert kwargs == {"fields": ["company_id"],
+                      "context": {"allowed_company_ids": [2], "active_test": False}}
+    # La lectura principal no cambia: sin active_test y con el mismo dominio exacto.
+    assert fake.calls[0][3]["context"] == {"allowed_company_ids": [2]}
+
+
+def test_relacion_archivada_de_la_misma_sociedad_no_rechaza_el_expediente():
+    fake = FakeOdoo()
+    recs = _reader(fake).read(2, "account.move", [5], fields=["line_ids"])
+
+    assert recs[0]["line_ids"] == [14]
+    assert fake.calls[1][2][0] == ["&", ["company_id", "=", 2], ["id", "in", [14]]]
+    assert fake.calls[1][3]["fields"] == ["company_id"]
+
+
+def test_relacion_archivada_de_otra_sociedad_sigue_ausente_por_dominio():
+    # La línea 15 es de co12, archivada: el dominio de compañía la excluye aunque
+    # active_test=False, y el expediente de co2 falla cerrado.
+    with pytest.raises(ExpedienteScopeError, match="relación hacia account.move.line"):
+        _reader(FakeOdoo()).read(2, "account.move", [6])
+
+
+def test_active_test_no_llega_a_la_lectura_principal_ni_al_llamante():
+    fake = FakeOdoo()
+    _reader(fake).search_read(2, "account.move.line", [["name", "=", "L4"]], fields=["name"])
+    assert fake.calls[0][3]["context"] == {"allowed_company_ids": [2]}
 
 
 @pytest.mark.parametrize("dropped", ["name", "line_ids", "company_id"])

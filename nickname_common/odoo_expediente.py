@@ -259,11 +259,16 @@ class ExpedienteReader:
         return names
 
     def _rpc(self, cid: int, model: str, caller: list, fields: list,
-             limit: Optional[int] = None) -> List[Dict]:
+             limit: Optional[int] = None, include_archived: bool = False) -> List[Dict]:
         domain = [["company_id", "=", cid]]
         if caller:
             domain = ["&", domain[0], *caller]
-        kwargs = {"fields": fields, "context": {"allowed_company_ids": [cid]}}
+        context = {"allowed_company_ids": [cid]}
+        if include_archived:
+            # Solo la comprobación interna de relaciones: un registro archivado de la
+            # misma sociedad existe y es suyo; el dominio de compañía no se amplía.
+            context["active_test"] = False
+        kwargs = {"fields": fields, "context": context}
         if limit is not None:
             kwargs["limit"] = limit
         # Ruta segura: ningún texto del servidor o de la red llega a logs ni excepciones.
@@ -307,7 +312,8 @@ class ExpedienteReader:
         for target, ids in pending.items():
             if not ids:
                 continue
-            found = self._rpc(cid, target, [["id", "in", sorted(ids)]], ["company_id"])
+            found = self._rpc(cid, target, [["id", "in", sorted(ids)]], ["company_id"],
+                              include_archived=True)
             if {r["id"] for r in found} != ids:
                 raise ExpedienteScopeError(
                     f"{model}: relación hacia {target} ajena, fuera del expediente o no verificable"
