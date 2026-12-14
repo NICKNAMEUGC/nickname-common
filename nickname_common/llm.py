@@ -100,6 +100,7 @@ su semántica de router (`NK_ROUTER=openrouter`).
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import http.client
 import json
 import logging
@@ -374,6 +375,39 @@ class ClassNotApiExecutable(ValueError):
     """
 
 
+class SelfAuditRejected(Exception):
+    """Ningún paso de la clase es independiente del autor: sería autoauditoría.
+
+    Regla `auditor_independiente_del_autor` de `ai_policy`: en todos los pasos
+    coincide con el autor la familia del modelo, el actor o la credencial. No
+    se toca la red ni el presupuesto. No hereda de ProviderNotConfigured: un
+    consumidor no debe tratarlo como «proveedor caído, degradar».
+    """
+
+
+class AuditProvenanceUnknown(Exception):
+    """Falta o es desconocida la procedencia que acredita la independencia.
+
+    La del autor (familia, actor o referencia de credencial) o el actor del
+    auditor. No hay llamada; el consumidor lo traduce a `AUDIT_PENDING`.
+    """
+
+
+@dataclass(frozen=True)
+class AuthorProvenance:
+    """Procedencia del autor de lo que se audita (complete_for, `author=`).
+
+    `family` es la familia del modelo autor (`provider_of`: 'anthropic',
+    'openai', 'gemini' o 'xai'; la da `LLMResult.family`), `actor` quien lo
+    firmó y `credential_ref` la referencia opaca de su credencial
+    (`LLMResult.credential_ref` si el autor salió por complete_for).
+    """
+
+    family: str
+    actor: str
+    credential_ref: str
+
+
 @dataclass(frozen=True)
 class LLMResult:
     text: str
@@ -389,6 +423,12 @@ class LLMResult:
     # "length", "content_filter" u "other". Campo nuevo con default: no
     # rompe a quien construye LLMResult a mano.
     finish_reason: str = "other"
+    # Solo los rellena complete_for: familia efectiva del modelo que respondió
+    # (`provider_of` del tier del paso, sea cual sea la vía) y referencia
+    # opaca de la credencial usada (`_credential_ref`). Son la procedencia que
+    # un auditor recibe después como `AuthorProvenance`.
+    family: str | None = None
+    credential_ref: str | None = None
 
 
 def get_model(tier: str) -> str:
@@ -904,8 +944,24 @@ def complete_for(
     data_collection: str | None = "deny",
     reasoning: Mapping[str, Any] | None = None,
     byok_provider_order: bool = True,
+    author: AuthorProvenance | None = None,
+    actor: str | None = None,
 ) -> LLMResult:
     """Completa un chat según la política de la CLASE de trabajo.
+
+    Independencia del auditor (2026-12-14, regla
+    `auditor_independiente_del_autor` de la clase; hoy `auditoria_ejecutiva`):
+    `author` es la procedencia del autor de lo que se audita y `actor` quien
+    audita. Sin `author` completo y de familia conocida, o sin `actor`:
+    `AuditProvenanceUnknown`, sin llamada. Antes de cada intento de red se
+    descarta el paso (`self-audit:<motivo>`) si coincide con el autor la
+    familia efectiva del modelo (`provider_of` del tier: OpenRouter no es otra
+    familia), el actor o la credencial que usaría la vía; vale igual con
+    `tier=` fijado, con overrides `NK_MODEL_<TIER>` (no cruzan de familia,
+    L-014) y en la cadena legado. Si no queda ningún paso independiente:
+    `SelfAuditRejected`, antes de tocar presupuesto o red. En una clase sin la
+    regla, `author` y `actor` son un ValueError: nadie debe creer que se
+    comprobó lo que no se comprueba.
 
     Parámetros añadidos el 2026-10-18 (todos opcionales, sin cambiar lo
     anterior):
@@ -1009,6 +1065,7 @@ def complete_for(
     if reasoning is not None and not isinstance(reasoning, Mapping):
         raise TypeError("reasoning debe ser un dict con la forma de OpenRouter")
     steps = _api_steps_for(clase, tier)
+    rechazos = _self_audit_rejections(clase, steps, author, actor)
     requested = [_step_requested_model(step) for step in steps]
     event_base = {
         "service": (
@@ -1039,13 +1096,13 @@ def complete_for(
     intentos: list[str] = []
     fallos_de_red: list[Exception] = []
     puertas_caidas: set[str] = set()
-    for step, model in zip(steps, requested):
+    for step, model, rechazo in zip(steps, requested, rechazos):
         step_tier, via = step.tier, step.via
         if via == "openrouter":
             label = f"openrouter:{model.split('/', 1)[0]}"
         else:
             label = _DIRECT_VIA_LABELS[via]
-        skip = _step_skip_reason(
+        skip = f"self-audit:{rechazo}" if rechazo else _step_skip_reason(
             via, step_tier, model, label,
             guard=guard, agent=agent, job_id=event_base["job_id"],
             puertas_caidas=puertas_caidas,
@@ -1074,6 +1131,9 @@ def complete_for(
                 clase, label, step_tier, motivo,
             )
             continue
+        result = dataclasses.replace(
+            result, family=provider_of(step_tier), credential_ref=_credential_ref(via)
+        )
         return _settle_result(
             result, guard=guard, event_base=event_base, json_schema=json_schema
         )
@@ -1091,6 +1151,79 @@ def complete_for(
         **event_base,
     )
     raise exhausted
+
+
+_VIA_KEY_ENV = {
+    "openrouter": ROUTER_KEY_ENV,
+    "anthropic_direct": ANTHROPIC_KEY_ENV,
+    "openai_direct": OPENAI_KEY_ENV,
+}
+
+
+def _credential_ref(via: str) -> str | None:
+    """Referencia opaca de la clave que usa la vía en este despliegue; None sin clave.
+
+    Digest truncado con separación de dominio: identifica la credencial sin
+    contenerla ni permitir recuperarla. La misma clave da la misma referencia
+    en cualquier servicio; sirve para comparar, nunca para autenticar.
+    """
+    if via == "gemini_direct":
+        key = _gemini_direct_key()
+    else:
+        key = os.getenv(_VIA_KEY_ENV[via], "").strip()
+    if not key:
+        return None
+    digest = hashlib.sha256(b"nickname_common.llm.credential_ref.v1\0" + key.encode("utf-8"))
+    return digest.hexdigest()[:16]
+
+
+def _self_audit_rejections(
+    clase: str, steps: tuple, author: AuthorProvenance | None, actor: str | None
+) -> list[str | None]:
+    """Por cada paso, el motivo por el que no es independiente del autor, o None.
+
+    Solo actúa en las clases con la regla `auditor_independiente_del_autor`;
+    en el resto devuelve todo None (y rechaza `author`/`actor`, que no se
+    comprobarían). Valida la procedencia y, si ningún paso es independiente,
+    lanza SelfAuditRejected.
+    """
+    regla = _ai_policy.RULE_AUDITOR_INDEPENDENT_FROM_AUTHOR
+    if regla not in _ai_policy.policy_for(clase).broker_rules:
+        if author is not None or actor is not None:
+            raise ValueError(
+                f"La clase {clase!r} no lleva la regla {regla!r}: author y actor "
+                "no se comprobarían"
+            )
+        return [None] * len(steps)
+    if not isinstance(author, AuthorProvenance):
+        raise AuditProvenanceUnknown(f"{clase}: falta la procedencia del autor (author=)")
+    for campo in ("family", "actor", "credential_ref"):
+        valor = getattr(author, campo)
+        if not isinstance(valor, str) or not valor.strip():
+            raise AuditProvenanceUnknown(f"{clase}: procedencia del autor sin {campo}")
+    if author.family not in {provider_of(t) for t in _DEFAULTS}:
+        raise AuditProvenanceUnknown(
+            f"{clase}: familia del autor desconocida ({author.family!r}); debe ser "
+            "la de provider_of / LLMResult.family"
+        )
+    if not isinstance(actor, str) or not actor.strip():
+        raise AuditProvenanceUnknown(f"{clase}: falta el actor que audita (actor=)")
+    rechazos: list[str | None] = []
+    for step in steps:
+        if actor.strip().casefold() == author.actor.strip().casefold():
+            rechazos.append("mismo-actor")
+        elif provider_of(step.tier) == author.family:
+            rechazos.append("misma-familia")
+        elif _credential_ref(step.via) == author.credential_ref.strip():
+            rechazos.append("misma-credencial")
+        else:
+            rechazos.append(None)
+    if all(rechazos):
+        raise SelfAuditRejected(
+            f"{clase}: ningún paso es independiente del autor. Pasos (tier@vía(motivo)): "
+            + " -> ".join(f"{s.tier}@{s.via}({m})" for s, m in zip(steps, rechazos))
+        )
+    return rechazos
 
 
 def _step_skip_reason(
