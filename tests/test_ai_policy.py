@@ -33,6 +33,7 @@ _CLASES = (
     "embeddings",
     "imagen",
     "agente_departamento",
+    "auditoria_ejecutiva",
 )
 
 _CLIENTE_DINERO = [
@@ -62,6 +63,7 @@ _CADENAS_API = {
     "embeddings": [("gemini_embedding", "gemini_direct")],
     "imagen": [("imagen", "gemini_direct")],
     "agente_departamento": [("claude_opus", "anthropic_direct")],
+    "auditoria_ejecutiva": [("gpt_quality", "openai_direct"), ("gpt_quality", "openrouter")],
 }
 
 _CADENAS_SUSCRIPCION = {
@@ -75,6 +77,7 @@ _CADENAS_SUSCRIPCION = {
     "embeddings": [],
     "imagen": [],
     "agente_departamento": [],
+    "auditoria_ejecutiva": [],
 }
 
 _CARRILES = {
@@ -88,6 +91,7 @@ _CARRILES = {
     "embeddings": "api",
     "imagen": "api",
     "agente_departamento": "api",
+    "auditoria_ejecutiva": "api",
 }
 
 
@@ -318,6 +322,12 @@ def _pol(**kw):
         (_pol(lane="batch"), "lane"),
         (_pol(lane="subscription", subscription_chain=(SubscriptionStep("copilot"),)), "CLI"),
         (_pol(broker_rules=("inventada",)), "regla"),
+        # La independencia la ejecuta complete_for: un CLI de suscripción la eludiría.
+        (_pol(broker_rules=(ai_policy.RULE_AUDITOR_INDEPENDENT_FROM_AUTHOR,),
+              subscription_chain=(SubscriptionStep("codex"),)), "exige lane=api"),
+        (_pol(broker_rules=(ai_policy.RULE_AUDITOR_INDEPENDENT_FROM_AUTHOR,),
+              lane="subscription", subscription_chain=(SubscriptionStep("codex"),)),
+         "exige lane=api"),
         ({"y": ClassPolicy(clase="x", lane="api", description="d",
                            api_chain=(ApiStep("gemini_flash", "openrouter"),))}, "distinta"),
     ],
@@ -354,3 +364,32 @@ def test_los_doce_departamentos_solo_con_sus_dos_jobs():
     assert ai_policy.ANTHROPIC_DIRECT_AUTHORIZED["nickname-odoo-agent"] == ("cfo",)
     # el crítico (cliente_dinero_tiempo_real) no recorre la vía directa en un departamento
     assert not ai_policy.anthropic_direct_allowed("nickname-finance-dept", "critico")
+
+
+def test_auditoria_ejecutiva_gpt_sin_claude_ni_suscripcion():
+    """SPEC-OFICINA-EJECUTIVA-CHAT-20261214 §6: GPT de gama alta directo → OpenRouter, sin
+    caída a Claude y sin cadena de suscripción. Mutación: un paso Claude o un CLI aquí cae."""
+    pol = ai_policy.policy_for("auditoria_ejecutiva")
+    assert pol.lane == "api"
+    assert pol.api_chain == (
+        ApiStep("gpt_quality", "openai_direct"), ApiStep("gpt_quality", "openrouter"),
+    )
+    assert all(llm.provider_of(p.tier) != "anthropic" for p in pol.api_chain)
+    assert pol.subscription_chain == ()
+    assert pol.broker_rules == (ai_policy.RULE_AUDITOR_INDEPENDENT_FROM_AUTHOR,)
+    assert ai_policy.RULE_AUDITOR_INDEPENDENT_FROM_AUTHOR in ai_policy.BROKER_RULES
+    assert ai_policy.POLICY_VERSION >= "2026-12-14.1"
+
+
+def test_solo_auditoria_ejecutiva_lleva_la_regla_de_independencia():
+    """El resto de clases no cambia: ninguna otra exige procedencia del autor."""
+    con_regla = [
+        clase for clase in ai_policy.all_classes()
+        if ai_policy.RULE_AUDITOR_INDEPENDENT_FROM_AUTHOR in ai_policy.policy_for(clase).broker_rules
+    ]
+    assert con_regla == ["auditoria_ejecutiva"]
+
+
+def test_la_clase_nueva_no_amplia_la_via_anthropic_directa():
+    """Límite del encargo: ni servicios nuevos en D-A ni otra vía para nadie."""
+    assert "nickname-executive-office" not in ai_policy.ANTHROPIC_DIRECT_AUTHORIZED

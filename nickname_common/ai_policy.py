@@ -56,6 +56,9 @@ primera llamada a `complete_for`):
 - `lane="api"` exige cadena API; `lane="subscription"` exige cadena de
   suscripción (la cadena API, si existe, es el respaldo cuando el Mini no
   está o no hay cuota).
+- Una clase con la regla `auditor_independiente_del_autor` es `lane="api"`
+  sin cadena de suscripción: la regla la ejecuta `complete_for`, y un CLI
+  de suscripción quedaría fuera de esa comprobación.
 """
 
 from __future__ import annotations
@@ -66,7 +69,7 @@ from typing import Mapping
 
 from nickname_common import llm
 
-POLICY_VERSION = "2026-11-14.1"
+POLICY_VERSION = "2026-12-14.1"
 
 LANES = ("api", "subscription")
 VIAS = ("openrouter", "anthropic_direct", "openai_direct", "gemini_direct")
@@ -82,8 +85,11 @@ _DIRECT_VIA_PROVIDER = {
 }
 
 # Reglas que aplica el broker de suscripciones (ola 4). Aquí solo se declaran.
+# Excepción: `auditor_independiente_del_autor` la ejecuta `llm.complete_for`
+# (cliente común), no el broker ni quien llama.
 RULE_DIFFERENT_FAMILY_FROM_AUTHOR = "familia_distinta_al_autor"
 RULE_OPENROUTER_LAST_RESORT_QUOTA = "openrouter_ultimo_recurso_cuota_agotada"
+RULE_AUDITOR_INDEPENDENT_FROM_AUTHOR = "auditor_independiente_del_autor"
 BROKER_RULES = {
     RULE_DIFFERENT_FAMILY_FROM_AUTHOR: (
         "El revisor debe ser de una familia distinta a la del autor del cambio: "
@@ -98,6 +104,16 @@ BROKER_RULES = {
         "host caído, timeout o error de red no acreditan cuota agotada. Regla "
         "vigente de docs/SUBSCRIPTION-EXECUTORS.md (nickname-apps-config) "
         "llevada al pool (SPEC-AI-PLANE-20261017 §4 y §6)."
+    ),
+    RULE_AUDITOR_INDEPENDENT_FROM_AUTHOR: (
+        "El auditor es independiente del autor de lo que audita: complete_for "
+        "exige la procedencia del autor (familia de modelo, actor y referencia "
+        "opaca de credencial) y, antes de cada intento de red, descarta el paso "
+        "cuya familia efectiva (la del tier, sea cual sea la vía: OpenRouter no "
+        "es otra familia), actor o credencial coincida con los del autor. "
+        "También con tier= fijado, overrides de entorno y cadena legado. Sin "
+        "procedencia acreditada no hay llamada "
+        "(SPEC-OFICINA-EJECUTIVA-CHAT-20261214 §6)."
     ),
 }
 
@@ -329,6 +345,19 @@ _POLICY: dict[str, ClassPolicy] = {
             ),
             api_chain=_api("claude_opus@anthropic_direct"),
         ),
+        ClassPolicy(
+            clase="auditoria_ejecutiva",
+            lane="api",
+            description=(
+                "Auditoría independiente de Assurance sobre los directivos autores de la "
+                "oficina ejecutiva (SPEC-OFICINA-EJECUTIVA-CHAT-20261214 §6): GPT de gama alta "
+                "directo y, como último recurso, por OpenRouter. Sin ningún paso Claude ni "
+                "cadena de suscripción. complete_for descarta cada paso cuya familia, actor o "
+                "credencial coincida con los del autor."
+            ),
+            api_chain=_api("gpt_quality@openai_direct", "gpt_quality@openrouter"),
+            broker_rules=(RULE_AUDITOR_INDEPENDENT_FROM_AUTHOR,),
+        ),
     )
 }
 
@@ -481,6 +510,13 @@ def validate(policy: dict[str, ClassPolicy] | None = None) -> None:
         for rule in p.broker_rules:
             if rule not in BROKER_RULES:
                 raise PolicyError(f"{name}: regla de broker desconocida {rule!r}")
+        if RULE_AUDITOR_INDEPENDENT_FROM_AUTHOR in p.broker_rules and (
+            p.lane != "api" or p.subscription_chain
+        ):
+            raise PolicyError(
+                f"{name}: la regla {RULE_AUDITOR_INDEPENDENT_FROM_AUTHOR!r} exige lane=api "
+                "sin cadena de suscripción (la ejecuta complete_for)"
+            )
 
 
 validate()
