@@ -34,6 +34,7 @@ _CLASES = (
     "imagen",
     "agente_departamento",
     "auditoria_ejecutiva",
+    "razonamiento_ejecutivo",
 )
 
 _CLIENTE_DINERO = [
@@ -64,6 +65,7 @@ _CADENAS_API = {
     "imagen": [("imagen", "gemini_direct")],
     "agente_departamento": [("claude_opus", "anthropic_direct")],
     "auditoria_ejecutiva": [("gpt_quality", "openai_direct"), ("gpt_quality", "openrouter")],
+    "razonamiento_ejecutivo": [],
 }
 
 _CADENAS_SUSCRIPCION = {
@@ -78,6 +80,7 @@ _CADENAS_SUSCRIPCION = {
     "imagen": [],
     "agente_departamento": [],
     "auditoria_ejecutiva": [],
+    "razonamiento_ejecutivo": ["claude"],
 }
 
 _CARRILES = {
@@ -92,6 +95,7 @@ _CARRILES = {
     "imagen": "api",
     "agente_departamento": "api",
     "auditoria_ejecutiva": "api",
+    "razonamiento_ejecutivo": "subscription",
 }
 
 
@@ -393,3 +397,22 @@ def test_solo_auditoria_ejecutiva_lleva_la_regla_de_independencia():
 def test_la_clase_nueva_no_amplia_la_via_anthropic_directa():
     """Límite del encargo: ni servicios nuevos en D-A ni otra vía para nadie."""
     assert "nickname-executive-office" not in ai_policy.ANTHROPIC_DIRECT_AUTHORIZED
+
+
+def test_razonamiento_ejecutivo_solo_cli_claude_de_suscripcion():
+    """Orden E4 02233f4c: un único CLI claude, sin API, sin fallback ni reglas de broker.
+    Mutación: un segundo CLI, un paso API o una regla de broker aquí cae."""
+    pol = ai_policy.policy_for("razonamiento_ejecutivo")
+    assert pol.lane == "subscription"
+    assert pol.api_chain == ()
+    assert pol.subscription_chain == (SubscriptionStep("claude"),)
+    assert pol.broker_rules == ()
+    assert ai_policy.POLICY_VERSION >= "2026-12-19.1"
+    assert ai_policy.as_dict()["classes"]["razonamiento_ejecutivo"]["subscription_chain"][0]["cli"] == "claude"
+
+
+def test_razonamiento_ejecutivo_no_es_ejecutable_por_api():
+    from nickname_common.llm import ClassNotApiExecutable, complete_for
+    with pytest.raises(ClassNotApiExecutable):
+        complete_for("razonamiento_ejecutivo", [{"role": "user", "content": "x"}], guard=None,
+                     budget_exempt="test")
