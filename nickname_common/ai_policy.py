@@ -69,7 +69,7 @@ from typing import Mapping
 
 from nickname_common import llm
 
-POLICY_VERSION = "2026-12-14.1"
+POLICY_VERSION = "2026-12-19.1"
 
 LANES = ("api", "subscription")
 VIAS = ("openrouter", "anthropic_direct", "openai_direct", "gemini_direct")
@@ -357,6 +357,16 @@ _POLICY: dict[str, ClassPolicy] = {
             ),
             api_chain=_api("gpt_quality@openai_direct", "gpt_quality@openrouter"),
             broker_rules=(RULE_AUDITOR_INDEPENDENT_FROM_AUTHOR,),
+        ),
+        ClassPolicy(
+            clase="razonamiento_ejecutivo",
+            lane="subscription",
+            description=(
+                "Razonamiento de los directivos de la oficina ejecutiva (orden E4 de Diego "
+                "02233f4c): exclusivamente el CLI claude con la suscripción del Mini. Sin cadena "
+                "API ni caída a otro CLI, proveedor o modelo: sin cuota o sin CLI, la tarea falla."
+            ),
+            subscription_chain=_subs("claude"),
         ),
     )
 }
