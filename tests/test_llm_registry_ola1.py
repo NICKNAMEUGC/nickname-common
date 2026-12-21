@@ -58,7 +58,7 @@ def _sin_overrides(monkeypatch):
 
 
 def test_version_del_paquete():
-    assert nickname_common.__version__ == "0.2.0"
+    assert nickname_common.__version__ == "0.2.3"
 
 
 def test_ningun_default_es_un_modelo_retirado():
