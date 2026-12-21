@@ -55,7 +55,7 @@ from dataclasses import dataclass
 # Versionado explícito: cualquier LLMUsageEventV1 con cost_source="catalog"
 # debería poder trazarse a la versión del catálogo que produjo esa cifra si
 # el consumidor decide guardarla (este módulo no la persiste por sí mismo).
-CATALOG_VERSION = "2026-10-18.2"
+CATALOG_VERSION = "2026-12-21.1"
 
 
 @dataclass(frozen=True)
@@ -126,6 +126,16 @@ _PRICES: dict[str, ModelPrice] = {
     # 36·4 + 5·20 µUSD; a 2/10 serían 122 µUSD). Sin `overrides` de contexto
     # largo en el listado de ese día. Ver docs/evidence/gemini4-argon-smoke-20261018.json.
     "gemini-4-argon": ModelPrice(
+        input_usd_per_million=4.00, output_usd_per_million=20.00
+    ),
+    # gemini-4-carbon (2026-12-21): tarifa Standard oficial de Google AI,
+    # https://ai.google.dev/gemini-api/docs/pricing#gemini-4-carbon (leída el
+    # 2026-12-21): 4,00 USD/M entrada y 20,00 USD/M salida (incluye thinking).
+    # Sin tramo de contexto largo publicado. Caché implícita (0,20) y Batch/Flex
+    # no se modelan aquí: el consumidor los deja como coste desconocido.
+    # Desde el 2026-12-15 Google enruta gemini-4-argon de proyectos existentes a
+    # gemini-4-carbon a tarifa Carbon (docs/deprecations#gemini-4-models).
+    "gemini-4-carbon": ModelPrice(
         input_usd_per_million=4.00, output_usd_per_million=20.00
     ),
     # Claude y GPT del registro (ids de la API directa; el slug de OpenRouter
