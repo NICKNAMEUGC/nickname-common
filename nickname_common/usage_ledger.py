@@ -9,7 +9,7 @@ pueda sumar un importe suelto.
     reapertura (el servicio) UsageLedger(ruta, ledger_id=..., service=..., currency=...)
     antes de cada intento    ledger.reserve(attempt_id, run_id=..., provider=..., at=...)
     con el evento completo   ledger.settle(attempt_id, evento)
-    gasto cierto del mes     ledger.month_used_micros(at)   # lanza si hay algo sin conciliar
+    gasto cierto del mes     ledger.month_used_micros(at)   # lanza si está vacío o sin conciliar
 
 Decisiones:
   - La reapertura NUNCA crea el fichero. `ledger_id` nace en el alta y se guarda
@@ -18,6 +18,10 @@ Decisiones:
   - `attempt_id` es la identidad (UUID por intento). `run_id` se comprueba, pero
     no identifica: un mismo ciclo puede hacer varias llamadas.
   - El periodo es el mes UTC de la reserva; un cierre posterior no lo mueve.
+  - Toda operación valida antes TODAS las filas: una inválida, aunque sea de otro
+    mes, impide leer un saldo y reservar.
+  - Un mes sin eventos no acredita gasto cero. Autorizar su primer intento es
+    ajeno al libro, que ni autoriza ni comprueba topes.
   - Un cierre idéntico no cambia nada; uno distinto se rechaza y queda el original.
   - No se guardan `reason`, `job_id` ni modelos (de estos y de los tokens, solo una
     huella para detectar discrepancias). Los errores llevan un código fijo, sin
@@ -55,27 +59,25 @@ _SERVICE = re.compile(r"(?=.{1,64}\Z)[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*")
 # dígitos ni «@»: no cabe una clave, un teléfono ni una dirección.
 _PROVIDER = re.compile(r"(?=.{1,40}\Z)[a-z]+(?:[:-][a-z]+)*")
 _CURRENCY = re.compile(r"[A-Z]{3}")
-_PERIOD = re.compile(r"[0-9]{4}-(?:0[1-9]|1[0-2])")
+_PERIOD = re.compile(r"(?!0000)[0-9]{4}-(?:0[1-9]|1[0-2])")
+_STORED_ID = re.compile(r"[0-9a-f]{32}")
+_DIGEST = re.compile(r"[0-9a-f]{64}")
 
-_PERIOD_CHECK = (
-    "GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]' AND substr({0}, 6) BETWEEN '01' AND '12'"
-)
-
-# El esquema se compara literalmente al abrir: hace también de versión. Las
-# restricciones las revisa además `integrity_check` sobre las filas ya escritas.
+# El esquema se compara literalmente al abrir: hace también de versión. Sus CHECK
+# son un mínimo; la validez de cada fila la decide `_check_attempt`.
 _SCHEMA = {
-    "ledger": f"""CREATE TABLE ledger (
+    "ledger": """CREATE TABLE ledger (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     ledger_id TEXT NOT NULL,
     service TEXT NOT NULL,
     currency TEXT NOT NULL,
-    first_period TEXT NOT NULL CHECK (first_period {_PERIOD_CHECK.format("first_period")})
+    first_period TEXT NOT NULL
 ) STRICT""",
-    "attempt": f"""CREATE TABLE attempt (
+    "attempt": """CREATE TABLE attempt (
     attempt_id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL,
     provider TEXT NOT NULL,
-    period TEXT NOT NULL CHECK (period {_PERIOD_CHECK.format("period")}),
+    period TEXT NOT NULL,
     outcome TEXT,
     cost_source TEXT,
     cost_micros INTEGER CHECK (cost_micros >= 0),
@@ -95,7 +97,7 @@ class UsageLedgerError(RuntimeError):
     servicio o moneda), `ledger_replaced` (cambió durante la operación).
     Entrada: `invalid_<campo>`, `call_not_made`, `event_scope_mismatch`.
     Intento: `attempt_already_reserved`, `attempt_not_reserved`, `attempt_conflict`.
-    Lectura: `period_not_covered`, `reconciliation_required`.
+    Lectura: `period_not_covered`, `month_without_events`, `reconciliation_required`.
     """
 
     def __init__(self, code: str) -> None:
@@ -112,7 +114,8 @@ class AttemptState(str, Enum):
 
 @dataclass(frozen=True)
 class MonthUsage:
-    """Intentos REGISTRADOS del mes. `used_micros` es None si alguno no tiene coste cierto."""
+    """Intentos REGISTRADOS del mes. `used_micros` es None si no hay ninguno o si
+    alguno no tiene coste cierto; 0 solo si hay intentos y todos acreditan 0."""
 
     period: str
     currency: str
@@ -149,6 +152,28 @@ def _utc_period(at: object) -> str:
 
 def _is_amount(value: object) -> bool:
     return type(value) is int and 0 <= value <= _MAX_INTEGER  # type() excluye bool
+
+
+def _cost_matches(source: CostSource, cost: object) -> bool:
+    return cost is None if source is CostSource.UNAVAILABLE else _is_amount(cost)
+
+
+def _check_attempt(row: tuple, first_period: str) -> None:
+    """Exige a una fila guardada lo mismo que `reserve` y `settle` exigen al escribirla."""
+    attempt_id, run_id, provider, period, *closing = row
+    _match(_STORED_ID, attempt_id, "ledger_invalid")
+    _match(_STORED_ID, run_id, "ledger_invalid")
+    _match(_PROVIDER, provider, "ledger_invalid")
+    _match(_PERIOD, period, "ledger_invalid")
+    if period < first_period:
+        raise UsageLedgerError("ledger_invalid")
+    if closing == [None] * 4:
+        return
+    outcome, source, cost, digest = closing
+    _match(_DIGEST, digest, "ledger_invalid")
+    # Un valor fuera de los enum es ValueError, que `_guarded` traduce a ledger_invalid.
+    if LLMOutcome(outcome) is LLMOutcome.BUDGET_BLOCKED or not _cost_matches(CostSource(source), cost):
+        raise UsageLedgerError("ledger_invalid")
 
 
 def _state(outcome: str | None, cost_source: str | None) -> AttemptState:
@@ -312,7 +337,7 @@ class UsageLedger:
             ).fetchall()
             states = [_state(outcome, source) for outcome, source, _ in rows]
             counts = {state.value: states.count(state) for state in AttemptState}
-            certain = counts["cost_known"] == len(rows)
+            certain = counts["cost_known"] == len(rows) > 0
             return MonthUsage(
                 period=period,
                 currency=self.currency,
@@ -323,11 +348,16 @@ class UsageLedger:
         return self._transaction(read)
 
     def month_used_micros(self, at: datetime) -> int:
-        """Gasto registrado y cierto del mes; `reconciliation_required` si no lo es."""
-        used = self.month_usage(at).used_micros
-        if used is None:
-            raise UsageLedgerError("reconciliation_required")
-        return used
+        """Gasto registrado y cierto del mes; si no lo hay, lanza.
+
+        `month_without_events`: el libro no contiene nada de ese mes, y eso no
+        acredita gasto cero. `reconciliation_required`: hay intentos sin coste cierto.
+        """
+        usage = self.month_usage(at)
+        if usage.used_micros is not None:
+            return usage.used_micros
+        unresolved = usage.pending + usage.cost_unknown + usage.outcome_uncertain
+        raise UsageLedgerError("reconciliation_required" if unresolved else "month_without_events")
 
     def unresolved(self) -> tuple[UnresolvedAttempt, ...]:
         """Intentos de cualquier mes sin coste cierto. No prueba que su proceso haya muerto."""
@@ -358,8 +388,7 @@ class UsageLedger:
             raise UsageLedgerError("call_not_made")
         if event.service != self.service or event.cost_currency != self.currency:
             raise UsageLedgerError("event_scope_mismatch")
-        unavailable = event.cost_source is CostSource.UNAVAILABLE
-        if event.cost_micros is not None if unavailable else not _is_amount(event.cost_micros):
+        if not _cost_matches(event.cost_source, event.cost_micros):
             raise UsageLedgerError("invalid_cost")
         tokens = (event.input_tokens, event.cached_input_tokens, event.output_tokens)
         if any(value is not None and not _is_amount(value) for value in tokens):
@@ -377,7 +406,7 @@ class UsageLedger:
     def _transaction(self, operation: Callable[[sqlite3.Connection, str], _T]) -> _T:
         """Una conexión y una transacción exclusiva de escritura por operación.
 
-        shortcut: comprueba la integridad del fichero entero cada vez; bien para
+        shortcut: valida el fichero entero y todas sus filas cada vez; bien para
         miles de intentos, revisar si un libro crece mucho más.
         """
 
@@ -404,4 +433,10 @@ class UsageLedger:
             raise UsageLedgerError("ledger_invalid")
         if rows[0][:3] != (self.ledger_id, self.service, self.currency):
             raise UsageLedgerError("ledger_mismatch")
-        return rows[0][3]
+        first_period = _match(_PERIOD, rows[0][3], "ledger_invalid")
+        for row in conn.execute(
+            "SELECT attempt_id, run_id, provider, period, "
+            "outcome, cost_source, cost_micros, detail_digest FROM attempt"
+        ):
+            _check_attempt(row, first_period)
+        return first_period

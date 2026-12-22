@@ -121,13 +121,25 @@ def test_un_importe_suelto_o_sin_reserva_no_entra(ledger):
 # --- Certeza ----------------------------------------------------------------
 
 
-def test_ausencia_y_coste_cero_se_distinguen(ledger):
+def test_un_mes_sin_eventos_no_es_un_cero_acreditado(ledger):
     empty = ledger.month_usage(JAN)
-    assert (empty.used_micros, empty.cost_known) == (0, 0)
+    assert (empty.used_micros, empty.cost_known, empty.pending) == (None, 0, 0)
+    rejected("month_without_events", ledger.month_used_micros, JAN)
+
     ledger.settle(reserve(ledger), event(0))
     zero = ledger.month_usage(JAN)
     assert (zero.used_micros, zero.cost_known) == (0, 1)
+    assert ledger.month_used_micros(JAN) == 0
     assert ledger.unresolved() == ()
+
+
+def test_el_cero_de_enero_no_acredita_febrero(ledger):
+    ledger.settle(reserve(ledger, 1), event(0))
+    rejected("month_without_events", ledger.month_used_micros, FEB)
+    reserve(ledger, 2, at=FEB)  # primer intento del mes: deja de estar vacío, pero no es cierto
+    rejected("reconciliation_required", ledger.month_used_micros, FEB)
+    ledger.settle(attempt_id(2), event(5))
+    assert (ledger.month_used_micros(JAN), ledger.month_used_micros(FEB)) == (0, 5)
 
 
 @pytest.mark.parametrize("closing, state", [
@@ -149,7 +161,8 @@ def test_lo_incierto_persiste_y_bloquea_su_mes(ledger, closing, state):
     assert (usage.cost_known, getattr(usage, state.value)) == (1, 1)
     rejected("reconciliation_required", again.month_used_micros, JAN)
     assert again.unresolved() == (UnresolvedAttempt(attempt_id(2), "2027-01", state),)
-    assert again.month_used_micros(FEB) == 0
+    again.settle(reserve(again, 3, at=FEB), event(5))
+    assert again.month_used_micros(FEB) == 5  # lo incierto de enero no bloquea febrero
 
 
 def test_bloqueo_presupuestario_no_es_una_llamada(ledger):
@@ -225,7 +238,7 @@ def test_alta_expresa_y_reapertura_son_distintas(tmp_path, path):
     rejected("ledger_exists", UsageLedger.create, path, **fields)
     assert reopen(created).month_used_micros(JAN) == 41
     rejected("invalid_path", UsageLedger.create, "uso.sqlite3", **fields)
-    for period in ("", "2027-13", "2027-00", "2027-1", None):
+    for period in ("", "2027-13", "2027-00", "2027-1", "0000-01", None):
         rejected("invalid_first_period", UsageLedger.create, tmp_path / "b", **{**fields, "first_period": period})
     assert not (tmp_path / "b").exists()
 
@@ -311,6 +324,95 @@ def test_contenido_incoherente_no_se_lee_como_cero(ledger, path, damage):
     conn.close()
     rejected("ledger_invalid", ledger.month_used_micros, JAN)
     rejected("ledger_invalid", ledger.month_usage, JAN)
+
+
+DECEMBER = datetime(2026, 12, 10, tzinfo=timezone.utc)
+
+
+@pytest.fixture
+def december(path):
+    """Libro de diciembre: 41 en diciembre y 5 en enero, ambos ciertos."""
+    ledger = UsageLedger.create(path, service=SERVICE, currency="USD", first_period="2026-12")
+    ledger.settle(reserve(ledger, 1, at=DECEMBER), event(41))
+    ledger.settle(reserve(ledger, 2, at=JAN), event(5))
+    return ledger
+
+
+def edit(path, statement):
+    """Edita el fichero con los CHECK activos: el daño es válido para SQLite."""
+    conn = sqlite3.connect(path)
+    assert conn.execute(statement).rowcount == 1
+    conn.commit()
+    assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+    conn.close()
+
+
+@pytest.mark.parametrize("damage", [
+    "provider = 'openrouter google'",
+    "provider = ''",
+    "attempt_id = ''",
+    "attempt_id = upper(attempt_id)",
+    "attempt_id = '00000000-0000-0000-0000-0000000003e9'",
+    "run_id = ''",
+    "run_id = 'ciclo'",
+    "detail_digest = ''",
+    "detail_digest = upper(detail_digest)",
+    "detail_digest = substr(detail_digest, 2)",
+    "outcome = 'budget_blocked', cost_source = 'unavailable', cost_micros = NULL",
+    "outcome = 'budget_blocked'",
+    "outcome = 'inventado'",
+    "cost_source = 'inventado'",
+    "period = '2026-11'",
+    "period = '2026-13'",
+    "period = '0000-01'",
+    "period = '2026-12 '",
+    "period = ''",
+])
+def test_una_fila_semanticamente_invalida_inutiliza_todo_el_libro(december, path, damage):
+    reserve(december, 3, at=JAN)
+    edit(path, f"UPDATE attempt SET {damage} WHERE cost_micros = 41")
+    rejected("ledger_invalid", reopen, december)
+    for at in (DECEMBER, JAN, FEB):  # también los meses que no contienen la fila dañada
+        rejected("ledger_invalid", december.month_usage, at)
+        rejected("ledger_invalid", december.month_used_micros, at)
+        rejected("ledger_invalid", reserve, december, 4, at=at)
+    rejected("ledger_invalid", december.settle, attempt_id(3), event(5))
+    rejected("ledger_invalid", december.unresolved)
+    conn = sqlite3.connect(path)
+    assert conn.execute("SELECT count(*), count(outcome) FROM attempt").fetchone() == (3, 2)
+    conn.close()
+
+
+def test_indice_desordenado_con_filas_validas(december, path):
+    # Todas las filas pasan la validación, pero una búsqueda por identidad podría
+    # no encontrar un intento ya reservado: solo lo ve integrity_check.
+    data = path.read_bytes()
+    assert data.count(attempt_id(1).encode()) == 1
+    path.write_bytes(data.replace(attempt_id(1).encode(), b"f" * 32))
+    rejected("ledger_invalid", december.month_used_micros, DECEMBER)
+    rejected("ledger_invalid", reserve, december, 3)
+
+
+@pytest.mark.parametrize("first_period", ["2027-01", "2026-13", "0000-01", ""])
+def test_cobertura_incoherente_con_los_intentos_guardados(december, path, first_period):
+    edit(path, f"UPDATE ledger SET first_period = '{first_period}'")
+    rejected("ledger_invalid", reopen, december)
+    rejected("ledger_invalid", december.month_used_micros, JAN)
+    rejected("ledger_invalid", reserve, december, 3, at=JAN)
+
+
+def test_el_libro_integro_reabre_con_todos_los_estados(december):
+    for n, closing in enumerate((
+        event(0), event(None), event(None, outcome=LLMOutcome.TIMEOUT),
+        event(7, outcome=LLMOutcome.TRANSPORT_ERROR), event(3, cost_source=CostSource.CATALOG),
+        event(None, outcome=LLMOutcome.CONTENT_ERROR),
+    ), start=3):
+        december.settle(reserve(december, n, at=FEB), closing)
+    reserve(december, 9, at=FEB)
+    again = reopen(december)
+    usage = again.month_usage(FEB)
+    assert (usage.cost_known, usage.cost_unknown, usage.outcome_uncertain, usage.pending) == (2, 2, 2, 1)
+    assert (again.month_used_micros(DECEMBER), again.month_used_micros(JAN)) == (41, 5)
 
 
 def test_ni_nulo_ni_decimal_caben_en_el_esquema(ledger, path):
@@ -472,11 +574,21 @@ def test_no_es_un_budget_store_y_el_guard_falla_en_cerrado(ledger):
     assert info.value.reason is BudgetBlockedReason.STORE_UNAVAILABLE
 
 
-def test_el_ejemplo_de_claude_md_funciona(tmp_path, monkeypatch):
+def test_el_ejemplo_de_claude_md_funciona_y_no_se_autoriza_a_si_mismo(tmp_path, monkeypatch):
     section = (REPO / "CLAUDE.md").read_text(encoding="utf-8").split("## Libro de uso persistente", 1)[1]
     example = section.split("```python\n", 1)[1].split("```", 1)[0]
     monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
-    exec(compile(example, "CLAUDE.md", "exec"), {})
+    names = {}
+    exec(compile(example, "CLAUDE.md", "exec"), names)
+    book, check, january = names["ledger"], names["comprobar_margen"], names["enero"]
+    february = datetime(2027, 2, 1, tzinfo=timezone.utc)
+    assert book.month_used_micros(january) == 82
+    rejected("month_without_events", check, "otro", february, None)
+    rejected("month_without_events", check, "otro", february, "intento-autorizado")
+    check("autorizado", february, "autorizado")
+    with pytest.raises(RuntimeError, match="tope"):  # con gasto cierto, la autorización no exime
+        monkeypatch.setitem(names, "TOPE_MICROS", book.month_used_micros(january))
+        check("autorizado", january, "autorizado")
 
 
 def test_nada_lo_importa_por_defecto():
