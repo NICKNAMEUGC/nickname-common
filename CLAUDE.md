@@ -203,6 +203,38 @@ if cost is None:
 guard.record_call(cost)
 ```
 
+## Libro de uso persistente (`usage_ledger.py`, opt-in)
+Almacén SQLite (stdlib) de intentos LLM para servicios cuyo gasto acumulado se pierde o se duplica al reiniciar. **Nada lo importa ni lo usa por defecto**, sin variables de entorno. Un fichero = un servicio + una moneda. El gasto del mes se proyecta desde `LLMUsageEventV1` completos; no hay forma de sumar un importe suelto.
+
+```python
+import tempfile, uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from nickname_common.models import CostSource, LLMOutcome, LLMUsageEventV1
+from nickname_common.usage_ledger import UsageLedger
+
+ruta = Path(tempfile.mkdtemp()) / "uso.sqlite3"   # directorio privado, ruta absoluta
+# Alta: UNA vez y a mano, nunca al arrancar. Guardar ledger_id fuera del fichero.
+ledger_id = UsageLedger.create(ruta, service="mi-servicio", currency="USD", first_period="2027-01").ledger_id
+# Arranque del servicio: solo reabre; si el fichero falta o es otro, UsageLedgerError.
+ledger = UsageLedger(ruta, ledger_id=ledger_id, service="mi-servicio", currency="USD")
+
+ahora = datetime(2027, 1, 15, tzinfo=timezone.utc)
+intento, ciclo = uuid.uuid4().hex, uuid.uuid4().hex   # el consumidor conserva `intento` si va a reintentar el cierre
+assert ledger.month_used_micros(ahora) < 5_000_000    # lanza si hay algo sin conciliar
+ledger.reserve(intento, run_id=ciclo, provider="openrouter:google", at=ahora)  # si lanza, NO llamar
+evento = LLMUsageEventV1(   # aquí iría el evento completo de ESE intento de red
+    service="mi-servicio", job_id="job", run_id=ciclo, reason="ejemplo", provider="openrouter:google",
+    requested_model="modelo", outcome=LLMOutcome.SERVED, cost_micros=41, cost_source=CostSource.PROVIDER_RESPONSE)
+ledger.settle(intento, evento)
+ledger.settle(intento, evento)                        # repetir la confirmación no suma
+assert ledger.month_used_micros(ahora) == 41
+```
+
+- Estados: `cost_known` (incluye 0 informado), `cost_unknown`, `outcome_uncertain` (timeout/transporte) y `pending`. Los tres últimos bloquean `month_used_micros` de su mes; `month_usage` da el recuento y `unresolved()` lo que hay que conciliar.
+- **No es compatible con `BudgetGuard`**: `record_call` solo entrega un importe y omite los `None`. Pasarlo como `store` bloquea (`STORE_UNAVAILABLE`); no escribir un adaptador que lo sortee. `complete_for` tampoco puede alimentarlo en general: emite un evento por cascada, no por intento, y un paso previo fallido no consta. Conectarlo exige un cambio aparte del transporte.
+- Límites: el gasto es el REGISTRADO, no el total del servicio si hay llamadas por otra vía. `first_period` es una declaración del operador (servicio que ya gastó este mes → el siguiente). Una llamada en curso también es `pending`: bloquea la lectura del mes y no prueba que el proceso muriera. Un `pending` se cierra con su evento; `cost_unknown` y `outcome_uncertain` son definitivos (no hay vía de corrección). Leer y reservar son pasos separados: dos procesos pueden pasar a la vez el tope. No detecta la restauración de una copia antigua del mismo libro ni una edición manual coherente. Que la ruta exista no acredita un volumen persistente: comprobarlo en el destino.
+
 ## Env vars (del consumidor)
 | Variable | Módulo | Default |
 |---|---|---|
