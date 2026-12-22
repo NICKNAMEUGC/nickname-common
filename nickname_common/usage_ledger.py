@@ -32,6 +32,7 @@ NO es un `BudgetStore`: ver «Libro de uso persistente» en CLAUDE.md.
 
 from __future__ import annotations
 
+import copy
 import os
 import re
 import sqlite3
@@ -375,10 +376,17 @@ class UsageLedger:
     def _accounting(
         self, event: LLMUsageEventV1
     ) -> tuple[str, str, tuple[str, str, int | None, str]]:
-        """Revalida el evento: es mutable y su constructor admite bool y fracciones."""
+        """Revalida el evento: es mutable y su constructor admite bool y fracciones.
+
+        Todo se lee de una copia privada, así que se guarda justo lo validado
+        aunque el llamante cambie su objeto entretanto. La copia no es una foto
+        atómica: si otro hilo lo muta mientras se copia, puede mezclar valores.
+        """
+        if type(event) is not LLMUsageEventV1:
+            raise UsageLedgerError("invalid_event")
+        event = copy.copy(event)  # superficial: los campos válidos son inmutables
         if (
-            type(event) is not LLMUsageEventV1
-            or type(event.schema_version) is not int
+            type(event.schema_version) is not int
             or event.schema_version != 1
             or type(event.outcome) is not LLMOutcome
             or type(event.cost_source) is not CostSource

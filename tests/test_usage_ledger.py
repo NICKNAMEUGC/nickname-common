@@ -17,8 +17,9 @@ from pathlib import Path
 
 import pytest
 
-from nickname_common import llm
+from nickname_common import llm, usage_ledger
 from nickname_common.budget import BudgetBlockedReason, BudgetExhausted, BudgetGuard, BudgetStore
+from nickname_common.fingerprint import fingerprint
 from nickname_common.models import CostSource, LLMOutcome, LLMUsageEventV1
 from nickname_common.usage_ledger import AttemptState, UnresolvedAttempt, UsageLedger, UsageLedgerError
 
@@ -171,6 +172,59 @@ def test_bloqueo_presupuestario_no_es_una_llamada(ledger):
         service=SERVICE, job_id="job", run_id=RUN, reason="prueba", requested_model="modelo")
     rejected("call_not_made", ledger.settle, attempt_id(1), blocked)
     assert ledger.month_usage(JAN).pending == 1
+
+
+# --- Evento mutado durante el cierre ----------------------------------------
+
+
+@pytest.mark.parametrize("changes", [
+    {"cost_micros": True},
+    {"cost_micros": 42},
+    {"outcome": LLMOutcome.BUDGET_BLOCKED},
+    {"cost_source": CostSource.CATALOG},
+    {"cost_source": CostSource.UNAVAILABLE, "cost_micros": None},
+    {"run_id": uuid.UUID(int=2).hex},
+    {"provider": "google-direct"},
+    {"service": "otro", "cost_currency": "EUR", "schema_version": 2},
+    {"requested_model": "otro", "response_model": "otro", "input_tokens": 1,
+     "cached_input_tokens": 1, "output_tokens": 1},
+])
+def test_se_guarda_lo_validado_aunque_el_evento_cambie_durante_la_huella(ledger, path, monkeypatch, changes):
+    reserve(ledger)
+    live = event(41)
+    calculated = []
+
+    def mutating(value):
+        for name, new in changes.items():
+            setattr(live, name, new)
+        calculated.append(fingerprint(value))
+        return calculated[-1]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(usage_ledger, "fingerprint", mutating)
+        assert ledger.settle(attempt_id(1), live) is AttemptState.COST_KNOWN
+    assert len(calculated) == 1
+    assert all(getattr(live, name) == new for name, new in changes.items())  # no se toca el original
+
+    conn = sqlite3.connect(path)
+    row = conn.execute("SELECT run_id, provider, outcome, cost_source, cost_micros, detail_digest FROM attempt")
+    assert row.fetchall() == [(RUN, PROVIDER, "served", "provider_response", 41, calculated[0])]
+    conn.close()
+    again = reopen(ledger)
+    assert again.month_used_micros(JAN) == 41
+    assert again.settle(attempt_id(1), event(41)) is AttemptState.COST_KNOWN  # la original sigue siendo idéntica
+    with pytest.raises(UsageLedgerError):
+        again.settle(attempt_id(1), live)  # la mutada, no
+    assert again.month_used_micros(JAN) == 41
+
+
+def test_un_evento_valido_corregido_antes_del_cierre_usa_sus_valores_actuales(ledger):
+    live = event(None)
+    live.cost_micros, live.cost_source = 7, CostSource.CATALOG
+    assert ledger.settle(reserve(ledger), live) is AttemptState.COST_KNOWN
+    live.cost_micros = 99  # mutarlo después no altera lo guardado
+    assert ledger.month_used_micros(JAN) == 7
+    rejected("attempt_conflict", ledger.settle, attempt_id(1), live)
 
 
 # --- Importes, ámbito y periodo ---------------------------------------------
