@@ -8,6 +8,7 @@ pueda sumar un importe suelto.
     alta (una vez, a mano)   UsageLedger.create(ruta, service=..., currency=..., first_period=...)
     reapertura (el servicio) UsageLedger(ruta, ledger_id=..., service=..., currency=...)
     antes de cada intento    ledger.reserve(attempt_id, run_id=..., provider=..., at=...)
+      o, con tope atómico    ledger.reserve_within_limit(attempt_id, ..., month_limit_micros=..., max_cost_micros=...)
     con el evento completo   ledger.settle(attempt_id, evento)
     gasto cierto del mes     ledger.month_used_micros(at)   # lanza si está vacío o sin conciliar
 
@@ -21,7 +22,8 @@ Decisiones:
   - Toda operación valida antes TODAS las filas: una inválida, aunque sea de otro
     mes, impide leer un saldo y reservar.
   - Un mes sin eventos no acredita gasto cero. Autorizar su primer intento es
-    ajeno al libro, que ni autoriza ni comprueba topes.
+    ajeno al libro, que no autoriza ni guarda topes. `reserve` no comprueba
+    ninguno; `reserve_within_limit` comprueba el que recibe en cada llamada.
   - Un cierre idéntico no cambia nada; uno distinto se rechaza y queda el original.
   - No se guardan `reason`, `job_id` ni modelos (de estos y de los tokens, solo una
     huella para detectar discrepancias). Los errores llevan un código fijo, sin
@@ -99,6 +101,8 @@ class UsageLedgerError(RuntimeError):
     Entrada: `invalid_<campo>`, `call_not_made`, `event_scope_mismatch`.
     Intento: `attempt_already_reserved`, `attempt_not_reserved`, `attempt_conflict`.
     Lectura: `period_not_covered`, `month_without_events`, `reconciliation_required`.
+    Margen (`reserve_within_limit`, además de los anteriores): `period_mismatch`,
+    `currency_mismatch`, `opening_mismatch`, `month_already_opened`, `month_limit_exceeded`.
     """
 
     def __init__(self, code: str) -> None:
@@ -149,6 +153,15 @@ def _utc_period(at: object) -> str:
         raise UsageLedgerError("invalid_at")
     utc = at.astimezone(timezone.utc)
     return f"{utc.year:04d}-{utc.month:02d}"
+
+
+def _fixed_utc_period(at: object) -> str:
+    """`_utc_period` con una sola lectura del desfase: un tzinfo puede responder
+    distinto cada vez. Solo para `reserve_within_limit`; las demás vías no cambian."""
+    offset = at.utcoffset() if isinstance(at, datetime) else None
+    if offset is None:
+        raise UsageLedgerError("invalid_at")
+    return _utc_period(at.replace(tzinfo=timezone(offset)))
 
 
 def _is_amount(value: object) -> bool:
@@ -281,7 +294,72 @@ class UsageLedger:
         attempt = _opaque_id(attempt_id, "invalid_attempt_id")
         run = _opaque_id(run_id, "invalid_run_id")
         _match(_PROVIDER, provider, "invalid_provider")
-        period = _utc_period(at)
+        self._insert_attempt(attempt, run, provider, _utc_period(at))
+
+    def reserve_within_limit(
+        self,
+        attempt_id: str,
+        *,
+        run_id: str,
+        provider: str,
+        at: datetime,
+        period: str,
+        currency: str,
+        month_limit_micros: int,
+        max_cost_micros: int,
+        opening_attempt_id: str | None = None,
+    ) -> None:
+        """Como `reserve`, pero comprueba el margen en la MISMA transacción. Si lanza, no se llama.
+
+        Admite si el gasto cierto del mes más `max_cost_micros` no supera
+        `month_limit_micros` (igualdad permitida). Exige que TODO el libro, no solo
+        el mes, esté conciliado: hay como mucho un intento en curso. `period`
+        («AAAA-MM») y `currency` deben coincidir con `at` y con el libro.
+
+        `opening_attempt_id` es la referencia externa al primer intento de un mes
+        vacío: debe ser este mismo intento y solo sirve mientras el mes siga vacío.
+        El libro no acredita su autoridad ni su vigencia, ni que el máximo sea real.
+        """
+        attempt = _opaque_id(attempt_id, "invalid_attempt_id")
+        if _match(_PERIOD, period, "invalid_period") != _fixed_utc_period(at):
+            raise UsageLedgerError("period_mismatch")
+        if _match(_CURRENCY, currency, "invalid_currency") != self.currency:
+            raise UsageLedgerError("currency_mismatch")
+        if not _is_amount(month_limit_micros) or month_limit_micros == 0:
+            raise UsageLedgerError("invalid_month_limit")
+        if not _is_amount(max_cost_micros) or max_cost_micros == 0:
+            raise UsageLedgerError("invalid_max_cost")
+        opening = opening_attempt_id is not None
+        if opening and _opaque_id(opening_attempt_id, "invalid_opening_attempt_id") != attempt:
+            raise UsageLedgerError("opening_mismatch")
+        run = _opaque_id(run_id, "invalid_run_id")
+        _match(_PROVIDER, provider, "invalid_provider")
+
+        def admit(conn: sqlite3.Connection) -> None:
+            rows = conn.execute(
+                "SELECT period, outcome, cost_source, cost_micros FROM attempt"
+            ).fetchall()
+            if any(_state(o, s) is not AttemptState.COST_KNOWN for _, o, s, _ in rows):
+                raise UsageLedgerError("reconciliation_required")
+            costs = [cost for saved_period, _, _, cost in rows if saved_period == period]
+            if opening and costs:
+                raise UsageLedgerError("month_already_opened")
+            if not opening and not costs:
+                raise UsageLedgerError("month_without_events")
+            if sum(costs) + max_cost_micros > month_limit_micros:
+                raise UsageLedgerError("month_limit_exceeded")
+
+        self._insert_attempt(attempt, run, provider, period, admit)
+
+    def _insert_attempt(
+        self,
+        attempt: str,
+        run: str,
+        provider: str,
+        period: str,
+        admit: Callable[[sqlite3.Connection], None] | None = None,
+    ) -> None:
+        """Recibe valores ya validados; no los recalcula, para registrar lo mismo que se admitió."""
 
         def insert(conn: sqlite3.Connection, first_period: str) -> None:
             if period < first_period:
@@ -292,6 +370,8 @@ class UsageLedger:
             if saved is not None:
                 same = saved == (run, provider, period)
                 raise UsageLedgerError("attempt_already_reserved" if same else "attempt_conflict")
+            if admit is not None:
+                admit(conn)
             conn.execute(
                 "INSERT INTO attempt (attempt_id, run_id, provider, period) VALUES (?, ?, ?, ?)",
                 (attempt, run, provider, period),

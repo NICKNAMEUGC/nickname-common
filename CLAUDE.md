@@ -254,7 +254,47 @@ print(ledger.month_usage(febrero).used_micros)       # None: febrero está vací
 - **Mes sin eventos ≠ cero**: `month_used_micros` lanza `month_without_events` y `month_usage` da `used_micros=None` con recuentos a 0. Solo devuelve 0 si hay intentos y todos acreditan 0. Cada mes empieza así, y su primer intento exige una autorización separada, ajena al libro y ligada a un `attempt_id` concreto (de un solo uso: la identidad no se reserva dos veces). El libro no la guarda ni la comprueba, y no hay que fabricar un evento a 0 para desbloquear el mes.
 - **Validez**: cada operación revalida todas las filas con las reglas del alta y el cierre (identidades, proveedor, periodo cubierto, estado, coste y forma de la huella). Una sola inválida, aunque sea de otro mes, da `ledger_invalid` e impide leer y reservar.
 - **No es compatible con `BudgetGuard`**: `record_call` solo entrega un importe y omite los `None`. Pasarlo como `store` bloquea (`STORE_UNAVAILABLE`); no escribir un adaptador que lo sortee. `complete_for` tampoco puede alimentarlo en general: emite un evento por cascada, no por intento, y un paso previo fallido no consta. Conectarlo exige un cambio aparte del transporte.
-- Límites: el gasto es el REGISTRADO, no el total del servicio si hay llamadas por otra vía. `first_period` es una declaración del operador (servicio que ya gastó este mes → el siguiente). Una llamada en curso también es `pending`: bloquea la lectura del mes y no prueba que el proceso muriera. Un `pending` se cierra con su evento; `cost_unknown` y `outcome_uncertain` son definitivos (no hay vía de corrección). Leer y reservar son pasos separados: dos procesos pueden pasar a la vez el tope, y `reserve` no lo comprueba. No detecta la restauración de una copia antigua del mismo libro ni una edición manual coherente (otro importe, otro mes cubierto o una fila borrada). Que la ruta exista no acredita un volumen persistente: comprobarlo en el destino.
+- Límites: el gasto es el REGISTRADO, no el total del servicio si hay llamadas por otra vía. `first_period` es una declaración del operador (servicio que ya gastó este mes → el siguiente). Una llamada en curso también es `pending`: bloquea la lectura del mes y no prueba que el proceso muriera. Un `pending` se cierra con su evento; `cost_unknown` y `outcome_uncertain` son definitivos (no hay vía de corrección). En el ejemplo anterior leer y reservar son pasos separados: dos procesos pueden pasar a la vez el tope, y `reserve` no lo comprueba (con 99 de 100, dos reservas de 1 acaban en 101); para eso está la reserva con tope de abajo. No detecta la restauración de una copia antigua del mismo libro ni una edición manual coherente (otro importe, otro mes cubierto o una fila borrada). Que la ruta exista no acredita un volumen persistente: comprobarlo en el destino.
+
+### Reserva con tope (`reserve_within_limit`, opt-in)
+Comprueba el margen y registra el intento en la misma transacción SQLite. Nadie la usa todavía; `reserve` y `settle` no cambian, ni el esquema.
+
+```python
+import tempfile, uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from nickname_common.models import CostSource, LLMOutcome, LLMUsageEventV1
+from nickname_common.usage_ledger import UsageLedger, UsageLedgerError
+
+ledger = UsageLedger.create(   # alta, como arriba: una vez y a mano
+    Path(tempfile.mkdtemp()) / "uso.sqlite3", service="mi-servicio", currency="USD", first_period="2027-01")
+
+def registrar(intento, coste, apertura=None):
+    ciclo = uuid.uuid4().hex
+    ledger.reserve_within_limit(   # si lanza, NO llamar
+        intento, run_id=ciclo, provider="openrouter:google", at=datetime(2027, 1, 15, tzinfo=timezone.utc),
+        period="2027-01", currency="USD",
+        month_limit_micros=100,    # tope vigente, lo fija el consumidor
+        max_cost_micros=41,        # máximo ACOTADO de este intento; si no se conoce, no hay llamada
+        opening_attempt_id=apertura)
+    ledger.settle(intento, LLMUsageEventV1(   # aquí iría el evento completo de ESE intento de red
+        service="mi-servicio", job_id="job", run_id=ciclo, reason="ejemplo", provider="openrouter:google",
+        requested_model="modelo", outcome=LLMOutcome.SERVED, cost_micros=coste, cost_source=CostSource.PROVIDER_RESPONSE))
+
+primero = uuid.uuid4().hex         # en real, el UUID que fija quien autoriza abrir el mes, no este proceso
+registrar(primero, 41, apertura=primero)
+registrar(uuid.uuid4().hex, 41)    # mes ya abierto: sin apertura
+try:
+    registrar(uuid.uuid4().hex, 41)
+except UsageLedgerError as exc:
+    rechazo = exc.code             # month_limit_exceeded: 82 + 41 > 100
+```
+
+- Admite si gasto cierto del mes + `max_cost_micros` ≤ `month_limit_micros`. Ambos, enteros positivos en micros; `period` y `currency` deben coincidir con el mes UTC de `at` y con el libro. Ese mes se calcula una sola vez, con una única lectura del desfase: el admitido es el registrado (solo en esta vía; `reserve` y las lecturas no cambian). No estima precios ni guarda el tope o el máximo.
+- **Un intento en curso como mucho**: cualquier `pending`, `cost_unknown` u `outcome_uncertain` del libro, **también de otro mes**, da `reconciliation_required` (más estricto que `month_used_micros`, que mira solo su mes). Nada se libera por tiempo. Como `cost_unknown` y `outcome_uncertain` no tienen vía de corrección, uno solo cierra esta vía en ese libro hasta que exista una conciliación, que es un cambio aparte.
+- **Mes vacío**: exige `opening_attempt_id`, la referencia externa a ESE primer intento (si es otro, `opening_mismatch`). En un mes con intentos se rechaza (`month_already_opened`): no es un permiso ordinario. No acredita gasto cero; quien autoriza responde del gasto previo que el libro no ve.
+- **Una unidad de gasto = un único libro completo**. No protege una credencial o un tope repartidos entre varios libros, ni las llamadas que salgan por `reserve` sin tope o sin pasar por el libro.
+- El libro no acredita la autoridad ni la vigencia del tope y de la apertura, que `at` sea la hora real, que el máximo sea cierto ni el límite efectivo del proveedor. Si el coste real supera el máximo declarado, se registra tal cual y puede rebasar el tope; la siguiente reserva ya lo cuenta.
 
 ## Env vars (del consumidor)
 | Variable | Módulo | Default |
