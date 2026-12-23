@@ -757,6 +757,19 @@ def test_el_mes_agotado_no_se_elude_con_un_desfase_variable(february_exhausted, 
     assert rows(february_exhausted) == before
 
 
+@pytest.mark.parametrize("hours, period", [
+    ((1,), "2027-01"), ((0,), "2027-02"),  # desfase estable
+    ((1, 0), "2027-02"), ((0, 1), "2027-01"), ((1, 1, 0), "2027-01"),
+])
+def test_paridad_las_vias_anteriores_conservan_su_lectura_del_mes(ledger, hours, period):
+    # `reserve` y las lecturas validan con una consulta del desfase y convierten con la siguiente.
+    ledger.reserve(attempt_id(1), run_id=RUN, provider=PROVIDER, at=edge_of_february(*hours))
+    assert [entry.period for entry in ledger.unresolved()] == [period]
+    ledger.settle(attempt_id(1), event(7))
+    assert ledger.month_usage(edge_of_february(*hours)).period == period
+    assert ledger.month_used_micros(edge_of_february(*hours)) == 7
+
+
 @pytest.mark.parametrize("hours", [(None,), (None, 1)])
 def test_una_fecha_sin_desfase_se_rechaza_en_las_dos_vias(at_99, hours):
     before = rows(at_99)

@@ -43,7 +43,7 @@ import uuid
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import TypeVar
@@ -149,13 +149,19 @@ def _opaque_id(value: object, code: str) -> str:
 
 
 def _utc_period(at: object) -> str:
-    # Una sola lectura del desfase: un tzinfo puede responder distinto cada vez, y
-    # `astimezone` lo consultaría de nuevo tras validarlo.
+    if not isinstance(at, datetime) or at.utcoffset() is None:
+        raise UsageLedgerError("invalid_at")
+    utc = at.astimezone(timezone.utc)
+    return f"{utc.year:04d}-{utc.month:02d}"
+
+
+def _fixed_utc_period(at: object) -> str:
+    """`_utc_period` con una sola lectura del desfase: un tzinfo puede responder
+    distinto cada vez. Solo para `reserve_within_limit`; las demás vías no cambian."""
     offset = at.utcoffset() if isinstance(at, datetime) else None
     if offset is None:
         raise UsageLedgerError("invalid_at")
-    utc = at.replace(tzinfo=None) - offset
-    return f"{utc.year:04d}-{utc.month:02d}"
+    return _utc_period(at.replace(tzinfo=timezone(offset)))
 
 
 def _is_amount(value: object) -> bool:
@@ -315,7 +321,7 @@ class UsageLedger:
         El libro no acredita su autoridad ni su vigencia, ni que el máximo sea real.
         """
         attempt = _opaque_id(attempt_id, "invalid_attempt_id")
-        if _match(_PERIOD, period, "invalid_period") != _utc_period(at):
+        if _match(_PERIOD, period, "invalid_period") != _fixed_utc_period(at):
             raise UsageLedgerError("period_mismatch")
         if _match(_CURRENCY, currency, "invalid_currency") != self.currency:
             raise UsageLedgerError("currency_mismatch")
