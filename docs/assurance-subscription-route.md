@@ -2,10 +2,10 @@
 # Vía de suscripción plana para el dictamen de César (assurance_supervisor): viabilidad y contrato mínimo
 # T-E4-ASSURANCE-RUTA-SUSCRIPCION-20261217 · base Common 6bfdd691 · contrato Apps `assurance_binding_v1.yaml` (PROPOSAL)
 
-## Vía única fijada (2026-12-23): `cesar-free-management`
+## Vía piloto (2026-12-23): `cesar-free-management`
 
 Diego autoriza específicamente **un único informe técnico nuevo de Óscar para Management y su relectura independiente
-por César**, sin datos financieros ni gasto (WI-E4-CESAR-DICTAMEN-INDEPENDIENTE-20261223). Common fija esa única vía:
+por César**, sin datos financieros ni gasto (WI-E4-CESAR-DICTAMEN-INDEPENDIENTE-20261223). Common fija esa vía (la única hasta la extensión de la sección siguiente):
 
 - `AUTHORIZED_SUBSCRIPTION_ROUTES = {"cesar-free-management": <huella>}`: la huella (`fingerprint`) cubre el contrato
   exacto, incluida la `credential_ref` real de la cuenta Codex Free (dominio `nickname_common.llm.credential_ref.v1`), que
@@ -21,6 +21,32 @@ por César**, sin datos financieros ni gasto (WI-E4-CESAR-DICTAMEN-INDEPENDIENTE
   de otros actores, objeto auditado, fuentes primarias, autoauditoría y política de pago sin cambios.
 
 La vía no acredita ningún dictamen: `ELIGIBLE` solo saldrá con una atestación real de César sobre el informe real.
+
+## Extensión a las siete sociedades (2026-12-23): seis vías nuevas, una por sociedad
+
+Diego pide extender el primer dictamen real independiente a las siete sociedades, una por una, conservando Management sin
+repetir y sin gasto (WI-E4-CESAR-DICTAMEN-SIETE-20261223, que es el `terms_admitted_ref` de las seis). Cada vía es el
+contrato del piloto (cuenta Codex Free exclusiva, canal `codex` `included_free`, mismo `signer_key_id` de César) salvo
+`route_id = "cesar-free-" + slug.replace("_", "-")` y `terms_admitted_ref`. Las huellas se derivaron en el Mini con la
+`credential_ref` real, que no vive en este repo. `cesar-free-management` no cambia.
+
+| Vía (`route_id`) | Ámbito (`ROUTE_BINDINGS`, singleton) | Autor exacto (`anthropic` /) |
+|---|---|---|
+| `cesar-free-nickname-media` | Odoo `12` | `cto_ai_ops` |
+| `cesar-free-onne-efficiency` | Odoo `1` | `cto_ai_ops` |
+| `cesar-free-hawkx-group` | Odoo `4` | `cfo_finance_grc` (previsto, sobre disponibilidad de parte sin importes) |
+| `cesar-free-lenker-auto` | Odoo `3` | `cfo_finance_grc` (previsto, ídem) |
+| `cesar-free-nickname-capital` | Odoo `13` | `cfo_finance_grc` (previsto, ídem) |
+| `cesar-free-prospera-biotech` | `"prospera_biotech"` (`str`) | `cso_regulatory_safety_prospera` (previsto, sobre disponibilidad de sonda técnica) |
+
+Los actores de HawkX, Lenker, Capital y Próspera están **pendientes de confirmación final de Diego antes de publicar**.
+
+**Próspera** no es una sociedad Odoo acreditada: `CESAR_COMPANY_IDS` sigue siendo `{1, 2, 3, 4, 12, 13}` (enteros). Su única
+vía admite el `str` literal exacto `prospera_biotech` en la invocación (`company_id`), en el binding y en la atestación
+firmada; un entero, `bool`, `float`, un alias (mayúsculas, espacios, guiones, salto de línea) u otro ámbito no coincide
+(`sociedad-denegada` / `sociedad-no-coincide`, o `faltan-datos` por el camino legado). El literal sobre cualquier otra vía
+da `REJECTED` (`sociedad-denegada`). Un binding solo puede ser un conjunto de enteros de `CESAR_COMPANY_IDS` o exactamente
+`{"prospera_biotech"}`; cualquier mezcla revienta al importar. La validación de IDs legada no cambia.
 
 ## Estado previo (2026-12-23, antes del pin): Codex Free verificado en el CLI
 
@@ -124,4 +150,4 @@ entra en esta vía hasta tenerla; nunca se sustituye por PBS (14) ni por un ente
    2026-12-23; el pin público de César está en `ROUTE_BINDINGS`.
 4. Contrato del job de auditoría con relectura de fuentes primarias (Oficina / Review Fixer).
 5. Broker con guarda de actor y credencial, no solo de familia, que llame a `evaluate_subscription_audit`.
-6. ~~SHA nuevo de Common con la huella de la vía~~: `cesar-free-management`, pendiente de su revisión independiente y merge.
+6. ~~SHA nuevo de Common con la huella de la vía~~: `cesar-free-management` mergeada; las seis vías nuevas, pendientes de revisión independiente y merge.
