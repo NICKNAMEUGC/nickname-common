@@ -13,7 +13,7 @@ import subprocess
 import sys
 import threading
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 
 import pytest
@@ -715,6 +715,54 @@ def test_el_periodo_explicito_es_el_utc(at_99):
     rejected("period_mismatch", reserve_limited, at_99, 2, at=edge, period="2027-02")
     reserve_limited(at_99, 2, at=edge)
     assert at_99.month_usage(JAN).pending == 1
+
+
+class Drifting(tzinfo):
+    """Responde los desfases dados, uno por consulta, y después siempre el último."""
+
+    def __init__(self, *hours):
+        self.offsets = [None if h is None else timedelta(hours=h) for h in hours]
+
+    def utcoffset(self, when):
+        return self.offsets.pop(0) if len(self.offsets) > 1 else self.offsets[0]
+
+
+def edge_of_february(*hours):
+    """00:30 del 1 de febrero: enero en UTC con desfase +1, febrero con 0."""
+    return datetime(2027, 2, 1, 0, 30, tzinfo=Drifting(*hours))
+
+
+@pytest.fixture
+def february_exhausted(at_99):
+    at_99.settle(reserve(at_99, 2, at=FEB), event(100))
+    return at_99
+
+
+@pytest.mark.parametrize("hours", [(1,), (1, 0), (1, 1, 0), (1, 1, 1, 0), (1, None), (1, 1, None)])
+def test_se_registra_en_el_mismo_mes_que_se_admitio(february_exhausted, hours):
+    book = february_exhausted
+    reserve_limited(book, 3, at=edge_of_february(*hours))  # (1,) es el control: desfase estable
+    assert (book.month_usage(JAN).pending, book.month_usage(FEB).pending) == (1, 0)
+    rejected("attempt_already_reserved", reserve_limited, book, 3, at=edge_of_february(*hours))
+    book.settle(attempt_id(3), event(1))
+    assert (book.month_used_micros(JAN), book.month_used_micros(FEB)) == (100, 100)
+
+
+@pytest.mark.parametrize("hours", [(0,), (0, 1), (0, 0, 1)])
+def test_el_mes_agotado_no_se_elude_con_un_desfase_variable(february_exhausted, hours):
+    before = rows(february_exhausted)
+    rejected("month_limit_exceeded", reserve_limited, february_exhausted, 3,
+             at=edge_of_february(*hours), period="2027-02")
+    rejected("period_mismatch", reserve_limited, february_exhausted, 3, at=edge_of_february(*hours))
+    assert rows(february_exhausted) == before
+
+
+@pytest.mark.parametrize("hours", [(None,), (None, 1)])
+def test_una_fecha_sin_desfase_se_rechaza_en_las_dos_vias(at_99, hours):
+    before = rows(at_99)
+    rejected("invalid_at", reserve, at_99, 2, at=edge_of_february(*hours))
+    rejected("invalid_at", reserve_limited, at_99, 2, at=edge_of_february(*hours))
+    assert rows(at_99) == before
 
 
 def test_mes_no_cubierto_con_tope(ledger):

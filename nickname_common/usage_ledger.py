@@ -43,7 +43,7 @@ import uuid
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from typing import TypeVar
@@ -149,9 +149,12 @@ def _opaque_id(value: object, code: str) -> str:
 
 
 def _utc_period(at: object) -> str:
-    if not isinstance(at, datetime) or at.utcoffset() is None:
+    # Una sola lectura del desfase: un tzinfo puede responder distinto cada vez, y
+    # `astimezone` lo consultaría de nuevo tras validarlo.
+    offset = at.utcoffset() if isinstance(at, datetime) else None
+    if offset is None:
         raise UsageLedgerError("invalid_at")
-    utc = at.astimezone(timezone.utc)
+    utc = at.replace(tzinfo=None) - offset
     return f"{utc.year:04d}-{utc.month:02d}"
 
 
@@ -283,7 +286,9 @@ class UsageLedger:
         caer, pudo haber hecho ya la llamada.
         """
         attempt = _opaque_id(attempt_id, "invalid_attempt_id")
-        self._insert_attempt(attempt, run_id, provider, at)
+        run = _opaque_id(run_id, "invalid_run_id")
+        _match(_PROVIDER, provider, "invalid_provider")
+        self._insert_attempt(attempt, run, provider, _utc_period(at))
 
     def reserve_within_limit(
         self,
@@ -321,6 +326,8 @@ class UsageLedger:
         opening = opening_attempt_id is not None
         if opening and _opaque_id(opening_attempt_id, "invalid_opening_attempt_id") != attempt:
             raise UsageLedgerError("opening_mismatch")
+        run = _opaque_id(run_id, "invalid_run_id")
+        _match(_PROVIDER, provider, "invalid_provider")
 
         def admit(conn: sqlite3.Connection) -> None:
             rows = conn.execute(
@@ -336,19 +343,17 @@ class UsageLedger:
             if sum(costs) + max_cost_micros > month_limit_micros:
                 raise UsageLedgerError("month_limit_exceeded")
 
-        self._insert_attempt(attempt, run_id, provider, at, admit)
+        self._insert_attempt(attempt, run, provider, period, admit)
 
     def _insert_attempt(
         self,
         attempt: str,
-        run_id: str,
+        run: str,
         provider: str,
-        at: datetime,
+        period: str,
         admit: Callable[[sqlite3.Connection], None] | None = None,
     ) -> None:
-        run = _opaque_id(run_id, "invalid_run_id")
-        _match(_PROVIDER, provider, "invalid_provider")
-        period = _utc_period(at)
+        """Recibe valores ya validados; no los recalcula, para registrar lo mismo que se admitió."""
 
         def insert(conn: sqlite3.Connection, first_period: str) -> None:
             if period < first_period:

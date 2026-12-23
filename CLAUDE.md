@@ -290,7 +290,7 @@ except UsageLedgerError as exc:
     rechazo = exc.code             # month_limit_exceeded: 82 + 41 > 100
 ```
 
-- Admite si gasto cierto del mes + `max_cost_micros` ≤ `month_limit_micros`. Ambos, enteros positivos en micros; `period` y `currency` deben coincidir con el mes UTC de `at` y con el libro. No estima precios ni guarda el tope o el máximo.
+- Admite si gasto cierto del mes + `max_cost_micros` ≤ `month_limit_micros`. Ambos, enteros positivos en micros; `period` y `currency` deben coincidir con el mes UTC de `at` y con el libro. Ese mes se calcula una sola vez: el admitido es el registrado. No estima precios ni guarda el tope o el máximo.
 - **Un intento en curso como mucho**: cualquier `pending`, `cost_unknown` u `outcome_uncertain` del libro, **también de otro mes**, da `reconciliation_required` (más estricto que `month_used_micros`, que mira solo su mes). Nada se libera por tiempo. Como `cost_unknown` y `outcome_uncertain` no tienen vía de corrección, uno solo cierra esta vía en ese libro hasta que exista una conciliación, que es un cambio aparte.
 - **Mes vacío**: exige `opening_attempt_id`, la referencia externa a ESE primer intento (si es otro, `opening_mismatch`). En un mes con intentos se rechaza (`month_already_opened`): no es un permiso ordinario. No acredita gasto cero; quien autoriza responde del gasto previo que el libro no ve.
 - **Una unidad de gasto = un único libro completo**. No protege una credencial o un tope repartidos entre varios libros, ni las llamadas que salgan por `reserve` sin tope o sin pasar por el libro.
