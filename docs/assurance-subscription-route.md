@@ -87,7 +87,13 @@ Resultados: `ELIGIBLE` (solo con la vía exacta —por huella— en la allowlist
 procedencia del autor, términos, vía no autorizada, sin verificador, inventario de otros actores o ledger de nonces sin evidencia válida) · `REJECTED_SELF_AUDIT` (mismo actor, familia o
 credencial que el autor) · `REJECTED` (Claude, API de pago o modalidad desconocida, `included_free` fuera de la cuenta, actor y CLI aprobados,
 identidad compartida o personal, credencial de otro actor, firma, repetición, fechas, sociedad, fuente, objeto auditado o
-autor no coincidente; sociedades 8 y 14 denegadas siempre).
+autor no coincidente; sociedad fuera del ámbito).
+
+Ámbito de sociedades de esta vía (`CESAR_COMPANY_IDS`): Odoo 1, 2, 3, 4, 12 y 13, según
+`.ag/joquetey/organization_map.yaml` de Apps@ed20b788 y `contratos/odoo_companies_v1.json` de Oficina@f684b235. Cualquier
+otro entero positivo, aunque coincida con la atestación, da `REJECTED` (`sociedad-denegada`); 8 (ROOM SERVICE) y 14 (PBS)
+siguen denegadas siempre (`DENIED_COMPANY_IDS`). **Próspera queda pendiente**: es un ámbito sin sociedad Odoo acreditada y no
+entra en esta vía hasta tenerla; nunca se sustituye por PBS (14) ni por un entero supuesto.
 
 ## Evidencia ausente para abrir la vía
 

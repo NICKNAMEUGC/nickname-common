@@ -77,6 +77,12 @@ SHARED_ACCOUNT_IDS = frozenset({
 # suscripción la convierte en API de pago.
 PAID_API_ENV = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY",
                 "GEMINI_API_KEY", "GOOGLE_AI_API_KEY", "XAI_API_KEY")
+# Sociedades Odoo en el ámbito de esta vía (César): `.ag/joquetey/organization_map.yaml`
+# de Apps@ed20b788 y `contratos/odoo_companies_v1.json` de Oficina@f684b235. Cualquier
+# otro entero, aunque coincida con la atestación, queda fuera. DENIED_COMPANY_IDS
+# (8 ROOM SERVICE, 14 PBS) sigue denegado siempre. Próspera no tiene sociedad Odoo
+# acreditada: no entra hasta que la tenga (nunca vía PBS ni con un entero supuesto).
+CESAR_COMPANY_IDS = frozenset({1, 2, 3, 4, 12, 13})
 # Ventana máxima de validez de una atestación y tolerancia de reloj.
 MAX_VALIDITY = timedelta(hours=24)
 CLOCK_SKEW = timedelta(minutes=5)
@@ -263,7 +269,7 @@ def _attestation_reasons(
         return ["faltan-datos"]
     if not _is_id(company_id):
         reasons.append("faltan-datos")
-    elif company_id in DENIED_COMPANY_IDS:
+    elif company_id in DENIED_COMPANY_IDS or company_id not in CESAR_COMPANY_IDS:
         reasons.append("sociedad-denegada")
     elif not (_is_id(att.get("company_id")) and att.get("company_id") == company_id):
         reasons.append("sociedad-no-coincide")
@@ -361,3 +367,5 @@ def _validate_authorized(authorized: Mapping[str, str]) -> None:
 
 
 _validate_authorized(AUTHORIZED_SUBSCRIPTION_ROUTES)
+if CESAR_COMPANY_IDS & DENIED_COMPANY_IDS:
+    raise ValueError("CESAR_COMPANY_IDS incluye una sociedad denegada")

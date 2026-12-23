@@ -546,3 +546,32 @@ def test_nulos_en_todas_las_fronteras_no_lanzan(autorizada):
     d = _eval(autorizada, _att(autorizada, author={"family": None, "actor": None, "credential_ref": None}),
               seen=None, others=None)
     assert d.outcome == asub.REJECTED and "autor-no-coincide" in d.reasons
+
+
+# --- Ámbito de sociedades de la vía César (Apps@ed20b788, Oficina@f684b235) -------
+
+def test_ambito_de_sociedades_fijado():
+    assert asub.CESAR_COMPANY_IDS == {1, 2, 3, 4, 12, 13}
+    assert not asub.CESAR_COMPANY_IDS & asub.DENIED_COMPANY_IDS
+
+
+@pytest.mark.parametrize("cid", [1, 2, 3, 4, 12, 13])
+def test_sociedad_del_ambito_coincidente(autorizada, cid):
+    d = _eval(autorizada, _att(autorizada, company_id=cid), company_id=cid)
+    assert (d.outcome, d.reasons) == (asub.ELIGIBLE, ())
+
+
+@pytest.mark.parametrize("cid", [8, 14, 99, 5, 15])
+def test_sociedad_fuera_del_ambito_aunque_coincida(autorizada, cid):
+    d = _eval(autorizada, _att(autorizada, company_id=cid), company_id=cid)
+    assert (d.outcome, d.reasons) == (asub.REJECTED, ("sociedad-denegada",))
+
+
+@pytest.mark.parametrize("att_cid,cid,reason", [
+    (2, 99, "sociedad-denegada"), (2, 8, "sociedad-denegada"), (2, 14, "sociedad-denegada"),
+    (99, 2, "sociedad-no-coincide"), (8, 2, "sociedad-no-coincide"), (14, 2, "sociedad-no-coincide"),
+    (1, 13, "sociedad-no-coincide"),
+])
+def test_sociedad_discrepante(autorizada, att_cid, cid, reason):
+    d = _eval(autorizada, _att(autorizada, company_id=att_cid), company_id=cid)
+    assert (d.outcome, d.reasons) == (asub.REJECTED, (reason,))
