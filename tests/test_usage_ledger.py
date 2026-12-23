@@ -11,6 +11,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -532,6 +533,9 @@ for step in job["steps"]:
     try:
         if "event" in step:
             ledger.settle(step["id"], LLMUsageEventV1(**step["event"]))
+        elif "limit" in step:
+            ledger.reserve_within_limit(step["id"], run_id=step["run_id"], provider=step["provider"],
+                                        at=datetime.fromisoformat(step["at"]), **step["limit"])
         else:
             ledger.reserve(step["id"], run_id=step["run_id"], provider=step["provider"],
                            at=datetime.fromisoformat(step["at"]))
@@ -617,6 +621,263 @@ def test_caida_al_confirmar_se_recupera_repitiendo_el_evento(ledger, crash, pend
     assert again.month_used_micros(JAN) == 41
 
 
+# --- Reserva con tope en la misma transacción -------------------------------
+
+LIMIT = {"period": "2027-01", "currency": "USD", "month_limit_micros": 100, "max_cost_micros": 1}
+
+
+def reserve_limited(ledger, n, *, at=JAN, provider=PROVIDER, run_id=RUN, **changes) -> str:
+    ledger.reserve_within_limit(attempt_id(n), run_id=run_id, provider=provider, at=at, **{**LIMIT, **changes})
+    return attempt_id(n)
+
+
+def limited_step(n, **changes):
+    return {**reserve_step(n), "limit": {**LIMIT, **changes}}
+
+
+def rows(ledger):
+    conn = sqlite3.connect(ledger._path)
+    try:
+        return conn.execute("SELECT * FROM attempt ORDER BY attempt_id").fetchall()
+    finally:
+        conn.close()
+
+
+@pytest.fixture
+def at_99(ledger):
+    ledger.settle(reserve(ledger, 1), event(99))
+    return ledger
+
+
+def test_limite_leer_y_reservar_por_separado_pasa_el_tope(at_99):
+    one, two = reopen(at_99), reopen(at_99)
+    assert [book.month_used_micros(JAN) + 1 <= 100 for book in (one, two)] == [True, True]
+    for n, book in enumerate((one, two), start=2):  # vía existente: ambos reservan
+        reserve(book, n)
+    for n in (2, 3):
+        at_99.settle(attempt_id(n), event(1))
+    assert at_99.month_used_micros(JAN) == 101
+
+
+def test_tope_igualdad_permitida_y_un_micro_mas_no(at_99):
+    before = rows(at_99)
+    rejected("month_limit_exceeded", reserve_limited, at_99, 2, max_cost_micros=2)
+    assert rows(at_99) == before
+    at_99.settle(reserve_limited(at_99, 2), event(1))
+    assert at_99.month_used_micros(JAN) == 100
+    rejected("month_limit_exceeded", reserve_limited, reopen(at_99), 3)
+
+
+def test_el_margen_se_mide_con_el_coste_real_aunque_supere_el_maximo_declarado(at_99):
+    at_99.settle(reserve_limited(at_99, 2), event(5))  # el libro no puede impedirlo: ya se gastó
+    assert at_99.month_used_micros(JAN) == 104
+    rejected("month_limit_exceeded", reserve_limited, at_99, 3)
+
+
+def test_la_suma_no_desborda(ledger):
+    top = 2**63 - 1
+    ledger.settle(reserve(ledger, 1), event(top))
+    rejected("month_limit_exceeded", reserve_limited, ledger, 2, month_limit_micros=top, max_cost_micros=top)
+
+
+@pytest.mark.parametrize("field, code", [
+    ("month_limit_micros", "invalid_month_limit"), ("max_cost_micros", "invalid_max_cost"),
+])
+@pytest.mark.parametrize("value", [None, 0, -1, True, 1.0, "1", 2**63, float("inf")])
+def test_tope_y_maximo_deben_ser_enteros_positivos_exactos(at_99, field, code, value):
+    before = rows(at_99)
+    rejected(code, reserve_limited, at_99, 2, **{field: value})
+    assert rows(at_99) == before
+
+
+@pytest.mark.parametrize("changes, code", [
+    ({"currency": "EUR"}, "currency_mismatch"),
+    ({"currency": "usd"}, "invalid_currency"),
+    ({"currency": None}, "invalid_currency"),
+    ({"period": "2027-02"}, "period_mismatch"),
+    ({"at": FEB}, "period_mismatch"),
+    ({"period": "2027-1"}, "invalid_period"),
+    ({"period": None}, "invalid_period"),
+    ({"at": datetime(2027, 1, 1)}, "invalid_at"),
+    ({"provider": "openrouter google"}, "invalid_provider"),
+    ({"run_id": "ciclo"}, "invalid_run_id"),
+    ({"opening_attempt_id": "persona@example.com"}, "invalid_opening_attempt_id"),
+])
+def test_ambito_no_coincidente_se_rechaza_sin_registrar(at_99, changes, code):
+    before = rows(at_99)
+    rejected(code, reserve_limited, at_99, 2, **changes)
+    assert rows(at_99) == before
+
+
+def test_el_periodo_explicito_es_el_utc(at_99):
+    madrid = timezone(timedelta(hours=1))
+    edge = datetime(2027, 2, 1, 0, 30, tzinfo=madrid)  # todavía enero en UTC
+    rejected("period_mismatch", reserve_limited, at_99, 2, at=edge, period="2027-02")
+    reserve_limited(at_99, 2, at=edge)
+    assert at_99.month_usage(JAN).pending == 1
+
+
+def test_mes_no_cubierto_con_tope(ledger):
+    rejected("period_not_covered", reserve_limited, ledger, 1, at=DECEMBER, period="2026-12",
+             opening_attempt_id=attempt_id(1))
+
+
+def test_un_mes_vacio_exige_la_referencia_a_ese_primer_intento(ledger):
+    rejected("month_without_events", reserve_limited, ledger, 1)
+    rejected("opening_mismatch", reserve_limited, ledger, 1, opening_attempt_id=attempt_id(2))
+    rejected("month_limit_exceeded", reserve_limited, ledger, 1, opening_attempt_id=attempt_id(1),
+             max_cost_micros=101)
+    assert rows(ledger) == []
+    reserve_limited(ledger, 1, opening_attempt_id=str(uuid.UUID(attempt_id(1))))  # misma identidad con guiones
+    assert ledger.month_usage(JAN).pending == 1
+
+
+def test_la_apertura_no_es_un_permiso_reutilizable(ledger):
+    ledger.settle(reserve_limited(ledger, 1, opening_attempt_id=attempt_id(1)), event(0))
+    rejected("attempt_already_reserved", reserve_limited, ledger, 1, opening_attempt_id=attempt_id(1))
+    rejected("opening_mismatch", reserve_limited, ledger, 2, opening_attempt_id=attempt_id(1))
+    # Otra apertura para un mes ya abierto, aunque su gasto cierto sea 0, tampoco vale.
+    rejected("month_already_opened", reserve_limited, ledger, 2, opening_attempt_id=attempt_id(2))
+    ledger.settle(reserve_limited(ledger, 2), event(1))
+    # El gasto de enero, cierto, no abre febrero.
+    rejected("month_without_events", reserve_limited, ledger, 3, at=FEB, period="2027-02")
+    reserve_limited(ledger, 3, at=FEB, period="2027-02", opening_attempt_id=attempt_id(3))
+
+
+@pytest.mark.parametrize("closing", [
+    None, event(None), event(None, outcome=LLMOutcome.TIMEOUT), event(1, outcome=LLMOutcome.TRANSPORT_ERROR),
+])
+def test_cualquier_intento_sin_conciliar_bloquea_toda_la_unidad(at_99, closing):
+    reserve(at_99, 2)
+    if closing is not None:
+        at_99.settle(attempt_id(2), closing)
+    before = rows(at_99)
+    wide = {"month_limit_micros": 10**9}
+    rejected("reconciliation_required", reserve_limited, at_99, 3, **wide)
+    rejected("reconciliation_required", reserve_limited, at_99, 3, at=FEB, period="2027-02",
+             opening_attempt_id=attempt_id(3), **wide)
+    assert rows(at_99) == before
+    reserve(at_99, 3, at=FEB)  # paridad: la vía existente no cambia
+
+
+def test_una_reserva_antigua_no_caduca(ledger):
+    reserve_limited(ledger, 1, opening_attempt_id=attempt_id(1))
+    later = datetime(2036, 1, 1, tzinfo=timezone.utc)
+    rejected("reconciliation_required", reserve_limited, reopen(ledger), 2, at=later, period="2036-01",
+             opening_attempt_id=attempt_id(2))
+
+
+def test_identidad_repetida_o_distinta_con_tope(at_99):
+    reserve_limited(at_99, 2)
+    rejected("attempt_already_reserved", reserve_limited, reopen(at_99), 2)
+    rejected("attempt_conflict", reserve_limited, at_99, 2, provider="google-direct")
+    rejected("attempt_conflict", reserve_limited, at_99, 2, run_id=uuid.UUID(int=2).hex)
+    rejected("attempt_already_reserved", reserve, at_99, 2)  # misma identidad en las dos vías
+
+
+def test_libro_ausente_ajeno_o_invalido_con_tope(at_99, path):
+    edit(path, "UPDATE attempt SET provider = ''")
+    rejected("ledger_invalid", reserve_limited, at_99, 2)
+    path.unlink()
+    rejected("ledger_unavailable", reserve_limited, at_99, 2)
+    assert not path.exists()
+    UsageLedger.create(path, service=SERVICE, currency="USD", first_period="2027-01")
+    rejected("ledger_mismatch", reserve_limited, at_99, 2, opening_attempt_id=attempt_id(2))
+
+
+def test_reserve_conserva_el_orden_de_sus_rechazos(ledger):
+    fields = {"attempt_id": "x", "run_id": "x", "provider": "", "at": None}
+    valid = {"attempt_id": attempt_id(1), "run_id": RUN, "provider": PROVIDER, "at": JAN}
+    for name in valid:
+        rejected(f"invalid_{name}", ledger.reserve, **fields)
+        fields[name] = valid[name]
+    ledger.reserve(**fields)
+
+
+def test_las_dos_vias_registran_la_misma_fila(at_99, tmp_path):
+    other = UsageLedger.create(tmp_path / "otro.sqlite3", service=SERVICE, currency="USD", first_period="2027-01")
+    other.settle(reserve(other, 1), event(99))
+    reserve(other, 2)
+    reserve_limited(at_99, 2)
+    assert rows(at_99) == rows(other)
+
+
+def test_una_conexion_no_decide_mientras_otra_esta_entre_comprobar_y_registrar(at_99, monkeypatch):
+    rival_book, outcome, blocked = reopen(at_99), [], []
+
+    def compete():
+        try:
+            reserve_limited(rival_book, 3)
+            outcome.append("ok")
+        except UsageLedgerError as exc:
+            outcome.append(exc.code)
+
+    rival = threading.Thread(target=compete)
+
+    class Paused(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if sql.startswith("INSERT INTO attempt") and not blocked:
+                blocked.append(True)  # margen ya comprobado, fila aún sin escribir
+                rival.start()
+                rival.join(0.5)
+                blocked.append(rival.is_alive())
+            return super().execute(sql, *args)
+
+    connect = sqlite3.connect
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", lambda *a, **k: connect(*a, factory=Paused, **k))
+        reserve_limited(at_99, 2)
+        rival.join(30)
+    assert blocked == [True, True]
+    assert outcome == ["reconciliation_required"]
+    at_99.settle(attempt_id(2), event(1))
+    assert at_99.month_used_micros(JAN) == 100
+
+
+def test_un_libro_ocupado_no_admite(at_99, path, monkeypatch):
+    monkeypatch.setattr(usage_ledger, "_BUSY_TIMEOUT_S", 0.05)
+    holder = sqlite3.connect(path, isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+    rejected("ledger_unavailable", reserve_limited, at_99, 2)
+    holder.close()
+    assert len(rows(at_99)) == 1
+
+
+def test_procesos_con_un_solo_hueco_admiten_exactamente_uno(at_99):
+    results = run_children(at_99, *[[limited_step(n)] for n in range(2, 8)])
+    assert sorted(code for (code,) in results) == ["ok"] + ["reconciliation_required"] * 5
+    winner = results.index(["ok"]) + 2
+    at_99.settle(attempt_id(winner), event(1))
+    assert at_99.month_used_micros(JAN) == 100
+
+
+def test_procesos_que_confirman_nunca_superan_el_tope(ledger):
+    ledger.settle(reserve_limited(ledger, 0, opening_attempt_id=attempt_id(0)), event(90))
+    jobs = [[step for n in range(start, start + 20) for step in (limited_step(n), settle_step(n, 1))]
+            for start in (100, 200, 300)]
+    results = run_children(ledger, *jobs)
+    admitted = sum(codes[::2].count("ok") for codes in results)
+    assert ledger.month_used_micros(JAN) == 90 + admitted <= 100
+    assert set().union(*(codes[::2] for codes in results)) <= {
+        "ok", "reconciliation_required", "month_limit_exceeded"}
+
+
+def test_procesos_con_la_misma_apertura_abren_una_vez(ledger):
+    step = limited_step(1, opening_attempt_id=attempt_id(1))
+    assert sorted(run_children(ledger, [step], [step])) == [["attempt_already_reserved"], ["ok"]]
+
+
+def test_caida_al_reservar_con_tope(at_99):
+    run_children(at_99, [limited_step(2)], crash="before")
+    assert at_99.month_used_micros(JAN) == 99  # no consta: aún no se había llamado
+    run_children(at_99, [limited_step(2)], crash="after")
+    again = reopen(at_99)
+    rejected("attempt_already_reserved", reserve_limited, again, 2)
+    rejected("reconciliation_required", reserve_limited, again, 3)
+    again.settle(attempt_id(2), event(0))  # conciliado: el hueco vuelve por coste real, no por tiempo
+    reserve_limited(again, 3)
+
+
 # --- Relación con lo existente ----------------------------------------------
 
 
@@ -643,6 +904,16 @@ def test_el_ejemplo_de_claude_md_funciona_y_no_se_autoriza_a_si_mismo(tmp_path, 
     with pytest.raises(RuntimeError, match="tope"):  # con gasto cierto, la autorización no exime
         monkeypatch.setitem(names, "TOPE_MICROS", book.month_used_micros(january))
         check("autorizado", january, "autorizado")
+
+
+def test_el_ejemplo_con_tope_de_claude_md_funciona(tmp_path, monkeypatch):
+    section = (REPO / "CLAUDE.md").read_text(encoding="utf-8").split("### Reserva con tope", 1)[1]
+    example = section.split("```python\n", 1)[1].split("```", 1)[0]
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    names = {}
+    exec(compile(example, "CLAUDE.md", "exec"), names)
+    assert names["ledger"].month_used_micros(JAN) == 82
+    assert names["rechazo"] == "month_limit_exceeded"
 
 
 def test_nada_lo_importa_por_defecto():
