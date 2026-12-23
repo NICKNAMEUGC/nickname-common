@@ -8,6 +8,11 @@ auditoría hecha por suscripción. Mientras no haya una vía autorizada en
 `AUTHORIZED_SUBSCRIPTION_ROUTES` (vacío) el resultado es como mucho
 `AUDIT_PENDING`: ningún contrato se autoriza a sí mismo.
 
+Modalidades de vía: `flat_subscription` (plan plano de pago) o `included_free`
+(plan incluido sin pago, solo CLI `codex`). Declarar `included_free` no afirma
+una suscripción de pago, y tenerlo verificado en el CLI no habilita el servicio:
+eso solo lo hace la huella exacta de la vía en la allowlist del código.
+
 No sustituye ni relaja `complete_for(author=, actor=)` ni `ai_policy.validate`:
 la clase `auditoria_ejecutiva` sigue siendo `lane=api` sin cadena de
 suscripción. Un broker u Oficina que quiera usar esta vía la integra aparte,
@@ -30,7 +35,9 @@ from nickname_common.llm import AuthorProvenance
 from nickname_common.odoo_expediente import DENIED_COMPANY_IDS
 
 SCHEMA_VERSION = "assurance_subscription_route/v1"
-ATTESTATION_VERSION = "assurance_subscription_attestation/v1"
+# v2 (2026-12-23): la atestación liga además el digest del objeto auditado
+# (`target_digest`) y la procedencia exacta del autor (`author`). Una v1 no vale.
+ATTESTATION_VERSION = "assurance_subscription_attestation/v2"
 
 ELIGIBLE = "ELIGIBLE"
 AUDIT_PENDING = "AUDIT_PENDING"
@@ -46,7 +53,18 @@ AUTHORIZED_SUBSCRIPTION_ROUTES: Mapping[str, str] = MappingProxyType({})
 # `llm.provider_of`). `claude` no está: un auditor Claude nunca es independiente
 # de los autores Claude de la Oficina.
 CLI_FAMILY = MappingProxyType({"codex": "openai", "grok": "xai", "agy": "gemini"})
+AUTHOR_FAMILIES = frozenset({"anthropic", "openai", "gemini", "xai"})
 FLAT_BILLING = "flat_subscription"
+# Modalidad incluida sin pago (plan Free de ChatGPT/Codex), declarada como tal:
+# no es una suscripción plana de pago. Solo la cuenta y el actor nominales que
+# Diego aprobó (2026-12-23, cuenta Codex Free exclusiva de César, sin gasto),
+# con CLI `codex` y familia `openai`, y como toda vía solo con su huella exacta
+# en AUTHORIZED_SUBSCRIPTION_ROUTES (cerrada mientras falte el contrato productivo).
+INCLUDED_FREE = "included_free"
+INCLUDED_FREE_CLI = "codex"
+INCLUDED_FREE_FAMILY = "openai"
+INCLUDED_FREE_ACCOUNT_ID = "chatgpt_assurance_cesar"
+INCLUDED_FREE_ACTOR = "assurance_supervisor"
 
 # Guarda adicional, solo puede endurecer: cuentas de suscripción ya conocidas
 # (`.ag/config/ai_accounts.yaml` de Apps, 2026-12-17), todas del pool del broker
@@ -63,15 +81,23 @@ PAID_API_ENV = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY",
 MAX_VALIDITY = timedelta(hours=24)
 CLOCK_SKEW = timedelta(minutes=5)
 
-_REF_RE = re.compile(r"^[0-9a-f]{16}$")
-_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+# Formas canónicas exactas (fullmatch, sin recortar): un alias con mayúsculas,
+# espacios o salto de línea no es el mismo identificador y no se normaliza.
+_REF_RE = re.compile(r"[0-9a-f]{16}")
+_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+_SLUG_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+_NONCE_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+_SIGNATURE_RE = re.compile(r"[A-Za-z0-9+/=_.:-]{1,1024}")
+
+_COLLECTIONS = (set, frozenset, list, tuple)
 
 _REJECT_SELF = frozenset({"mismo-actor", "misma-familia", "misma-credencial"})
 _REJECT = frozenset({
     "familia-claude", "familia-incoherente", "identidad-compartida", "cuenta-pool-o-personal",
-    "credencial-de-otro-actor", "api-de-pago", "firma-invalida", "repeticion",
+    "credencial-de-otro-actor", "api-de-pago", "modalidad-no-admitida", "firma-invalida", "repeticion",
     "fecha-invalida", "caducada", "sociedad-no-coincide", "sociedad-denegada",
     "fuente-no-coincide", "dictamen-no-coincide", "identidad-no-coincide",
+    "objetivo-no-coincide", "autor-no-coincide",
 })
 
 SignatureVerifier = Callable[[str, bytes, str], bool]
@@ -86,6 +112,38 @@ class SubscriptionAuditDecision:
 
 def _text(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
+
+
+def _exact(regex: re.Pattern[str], value: Any) -> str:
+    """El valor tal cual si es texto en forma canónica; si no, ''."""
+    return value if isinstance(value, str) and regex.fullmatch(value) else ""
+
+
+def _norm(value: Any) -> str:
+    """Forma laxa SOLO para detectar autoauditoría: un alias nunca la esquiva."""
+    return _text(value).lower()
+
+
+def _is_id(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _exact_set(value: Any, regex: re.Pattern[str]) -> frozenset[str] | None:
+    """Colección del consumidor con todas sus entradas exactas; si no, None (nunca un vacío supuesto)."""
+    if not isinstance(value, _COLLECTIONS) or not all(_exact(regex, v) for v in value):
+        return None
+    return frozenset(value)
+
+
+def _author_fields(author: Any) -> dict[str, str] | None:
+    """Procedencia del autor en forma canónica, o None si no es exacta y conocida."""
+    if not isinstance(author, AuthorProvenance):
+        return None
+    family = author.family if isinstance(author.family, str) and author.family in AUTHOR_FAMILIES else ""
+    actor, ref = _exact(_SLUG_RE, author.actor), _exact(_REF_RE, author.credential_ref)
+    if not (family and actor and ref):
+        return None
+    return {"family": family, "actor": actor, "credential_ref": ref}
 
 
 def _mentions_paid_key(obj: Any) -> bool:
@@ -114,7 +172,7 @@ def attestation_payload(attestation: Mapping[str, Any]) -> bytes:
     return fingerprint(body).encode("ascii")
 
 
-def _route_reasons(route: Any, other_actor_refs: Container[str]) -> tuple[list[str], str | None]:
+def _route_reasons(route: Any, other_actor_refs: frozenset[str] | None) -> tuple[list[str], str | None]:
     """Motivos del contrato de vía y su huella (None si no es un contrato legible)."""
     if not isinstance(route, Mapping) or route.get("schema_version") != SCHEMA_VERSION:
         return ["faltan-datos"], None
@@ -125,25 +183,35 @@ def _route_reasons(route: Any, other_actor_refs: Container[str]) -> tuple[list[s
     reasons: list[str] = []
     channel = route.get("channel") if isinstance(route.get("channel"), Mapping) else {}
     principal = route.get("principal") if isinstance(route.get("principal"), Mapping) else {}
-    route_id = _text(route.get("route_id"))
-    cli = _text(channel.get("cli"))
-    actor = _text(principal.get("actor"))
-    family = _text(principal.get("family"))
-    ref = _text(principal.get("credential_ref"))
-    if not (route_id and cli and actor and family and _REF_RE.match(ref)
-            and _text(principal.get("account_id")) and _text(principal.get("signer_key_id"))):
+    route_id = _exact(_SLUG_RE, route.get("route_id"))
+    cli = _exact(_SLUG_RE, channel.get("cli"))
+    actor = _exact(_SLUG_RE, principal.get("actor"))
+    raw_family = principal.get("family")
+    family = raw_family if isinstance(raw_family, str) and raw_family in AUTHOR_FAMILIES else ""
+    ref = _exact(_REF_RE, principal.get("credential_ref"))
+    if not (route_id and cli and actor and family and ref
+            and _exact(_SLUG_RE, principal.get("account_id")) and _exact(_SLUG_RE, principal.get("signer_key_id"))):
         reasons.append("faltan-datos")
-    if _mentions_paid_key(route) or channel.get("billing") != FLAT_BILLING:
+    billing = channel.get("billing")
+    if _mentions_paid_key(route) or billing not in (FLAT_BILLING, INCLUDED_FREE):
         reasons.append("api-de-pago")
+    elif billing == INCLUDED_FREE and (
+            cli != INCLUDED_FREE_CLI or family != INCLUDED_FREE_FAMILY or actor != INCLUDED_FREE_ACTOR
+            or principal.get("account_id") != INCLUDED_FREE_ACCOUNT_ID):
+        reasons.append("modalidad-no-admitida")
     if cli == "claude" or family == "anthropic":
         reasons.append("familia-claude")
     elif cli and CLI_FAMILY.get(cli) != family:
         reasons.append("familia-incoherente")
-    if principal.get("pool") is not False or _text(principal.get("dedicated_to")) != actor or not actor:
+    if principal.get("pool") is not False or principal.get("dedicated_to") != actor or not actor:
         reasons.append("identidad-compartida")
-    if _text(principal.get("account_id")) in SHARED_ACCOUNT_IDS:
+    if _norm(principal.get("account_id")) in SHARED_ACCOUNT_IDS:
         reasons.append("cuenta-pool-o-personal")
-    if ref and ref in other_actor_refs:
+    # Sin inventario de credenciales de otros actores (omitido, vacío o con una
+    # referencia no exacta) no se puede descartar una credencial ajena: pendiente.
+    if not other_actor_refs:
+        reasons.append("inventario-otros-actores-desconocido")
+    elif _norm(principal.get("credential_ref")) in other_actor_refs:
         reasons.append("credencial-de-otro-actor")
     if not (_text(channel.get("terms_ref")) and _text(channel.get("terms_admitted_ref"))):
         reasons.append("terminos-no-admitidos")
@@ -154,69 +222,81 @@ def _route_reasons(route: Any, other_actor_refs: Container[str]) -> tuple[list[s
 
 def _independence_reasons(route: Mapping[str, Any], author: Any) -> list[str]:
     principal = route.get("principal") if isinstance(route.get("principal"), Mapping) else {}
-    if not isinstance(author, AuthorProvenance):
-        return ["procedencia-autor-desconocida"]
-    a_family, a_actor, a_ref = _text(author.family), _text(author.actor), _text(author.credential_ref)
-    if a_family not in ("anthropic", "openai", "gemini", "xai") or not a_actor or not a_ref:
-        return ["procedencia-autor-desconocida"]
+    # Cada coincidencia conocida con el auditor cuenta por sí sola, en forma laxa
+    # (un alias no la esquiva) y aunque otro dato del autor falte o esté mal formado.
     reasons = []
-    if a_actor == _text(principal.get("actor")):
-        reasons.append("mismo-actor")
-    if a_family == _text(principal.get("family")):
-        reasons.append("misma-familia")
-    if a_ref == _text(principal.get("credential_ref")):
-        reasons.append("misma-credencial")
+    for field, reason in (("actor", "mismo-actor"), ("family", "misma-familia"),
+                          ("credential_ref", "misma-credencial")):
+        value = _norm(author.get(field) if isinstance(author, Mapping) else getattr(author, field, None))
+        if value and value == _norm(principal.get(field)):
+            reasons.append(reason)
+    # Procedencia del modelo autor (actor, credencial opaca, familia conocida); un
+    # login humano, un correo o una familia `human`/`unknown` no la sustituyen.
+    if _author_fields(author) is None:
+        reasons.append("procedencia-autor-desconocida")
     return reasons
 
 
 def _attestation_reasons(
-    route: Mapping[str, Any], att: Any, *, company_id: Any, primary_source_digests: Iterable[str],
-    dictamen: Any, now: datetime, seen_nonces: Container[str],
+    route: Mapping[str, Any], att: Any, *, author: Any, target_digest: Any, company_id: Any,
+    primary_source_digests: Iterable[str], dictamen: Any, now: Any, seen_nonces: frozenset[str] | None,
     verify_signature: SignatureVerifier | None,
 ) -> list[str]:
     principal = route.get("principal") if isinstance(route.get("principal"), Mapping) else {}
     if not isinstance(att, Mapping) or att.get("schema_version") != ATTESTATION_VERSION:
         return ["faltan-datos"]
+    # Valores de confianza del consumidor: cualquiera defectuoso (digest inválido o
+    # repetido, objetivo sin digest, reloj sin fecha) bloquea; nada se filtra en silencio.
+    expected = (tuple(primary_source_digests)
+                if isinstance(primary_source_digests, (list, tuple, set, frozenset)) else ())
+    if not (expected and all(_exact(_DIGEST_RE, d) for d in expected) and len(set(expected)) == len(expected)
+            and _exact(_DIGEST_RE, target_digest) and isinstance(now, datetime)):
+        return ["faltan-datos"]
     reasons: list[str] = []
     sources = att.get("source_digests")
-    nonce = _text(att.get("nonce"))
+    nonce = _exact(_NONCE_RE, att.get("nonce"))
+    signature = _exact(_SIGNATURE_RE, att.get("signature"))
     issued, expires = _parse_ts(att.get("issued_at")), _parse_ts(att.get("expires_at"))
-    expected_sources = {d for d in primary_source_digests if isinstance(d, str) and _DIGEST_RE.match(d)}
-    if not (isinstance(sources, list) and sources and expected_sources and nonce
-            and _text(att.get("signature")) and _text(att.get("dictamen_digest"))
-            and isinstance(att.get("company_id"), int) and issued and expires):
+    if not (isinstance(sources, list) and sources and nonce and signature and _text(att.get("dictamen_digest"))
+            and "company_id" in att and isinstance(att.get("author"), Mapping)
+            and _exact(_DIGEST_RE, att.get("target_digest")) and issued and expires):
         return ["faltan-datos"]
-    if not (isinstance(company_id, int) and not isinstance(company_id, bool) and company_id > 0):
+    if not _is_id(company_id):
         reasons.append("faltan-datos")
     elif company_id in DENIED_COMPANY_IDS:
         reasons.append("sociedad-denegada")
-    elif att.get("company_id") != company_id or isinstance(att.get("company_id"), bool):
+    elif not (_is_id(att.get("company_id")) and att.get("company_id") == company_id):
         reasons.append("sociedad-no-coincide")
-    if not all(isinstance(d, str) and _DIGEST_RE.match(d) for d in sources) or set(sources) != expected_sources:
+    if (not all(_exact(_DIGEST_RE, d) for d in sources) or len(set(sources)) != len(sources)
+            or set(sources) != set(expected)):
         reasons.append("fuente-no-coincide")
+    if att.get("target_digest") != target_digest:
+        reasons.append("objetivo-no-coincide")
+    trusted_author = _author_fields(author)  # sin procedencia válida ya queda pendiente
+    if trusted_author is not None and dict(att.get("author")) != trusted_author:
+        reasons.append("autor-no-coincide")
     try:
         dictamen_fp = fingerprint(dictamen)
     except (TypeError, ValueError):
         dictamen_fp = None
     if dictamen is None or att.get("dictamen_digest") != dictamen_fp:
         reasons.append("dictamen-no-coincide")
-    if (_text(att.get("actor")) != _text(principal.get("actor"))
-            or _text(att.get("credential_ref")) != _text(principal.get("credential_ref"))
-            or _text(att.get("signer_key_id")) != _text(principal.get("signer_key_id"))
-            or _text(att.get("route_id")) != _text(route.get("route_id"))):
+    if any(att.get(k) != principal.get(k) for k in ("actor", "credential_ref", "signer_key_id")) \
+            or att.get("route_id") != route.get("route_id"):
         reasons.append("identidad-no-coincide")
-    if nonce in seen_nonces:
+    if seen_nonces is None:  # ledger ausente, de otro tipo o con entradas no exactas
+        reasons.append("ledger-nonces-invalido")
+    elif nonce in seen_nonces:
         reasons.append("repeticion")
     if now.tzinfo is None or expires <= issued or expires - issued > MAX_VALIDITY or issued > now + CLOCK_SKEW:
         reasons.append("fecha-invalida")
-    elif now > expires:
+    elif now >= expires:  # en el instante exacto de expiración ya no vale
         reasons.append("caducada")
     if verify_signature is None:
         reasons.append("sin-verificador-de-firma")
     else:
         try:
-            ok = verify_signature(_text(att.get("signer_key_id")), attestation_payload(att),
-                                  _text(att.get("signature"))) is True
+            ok = verify_signature(principal.get("signer_key_id"), attestation_payload(att), signature) is True
         except Exception:  # un verificador roto nunca acredita una firma
             ok = False
         if not ok:
@@ -229,29 +309,38 @@ def evaluate_subscription_audit(
     *,
     author: Any,
     attestation: Any,
+    target_digest: Any,
     company_id: Any,
     primary_source_digests: Iterable[str],
     dictamen: Any,
     now: datetime,
     seen_nonces: Container[str],
-    other_actor_credential_refs: Container[str] = frozenset(),
+    other_actor_credential_refs: Container[str] | None = None,
     verify_signature: SignatureVerifier | None = None,
 ) -> SubscriptionAuditDecision:
     """Decide si un dictamen por suscripción sería auditoría independiente. Nunca lanza.
 
-    - `route`: contrato de la vía (`SCHEMA_VERSION`); `author`: `AuthorProvenance`.
-    - `attestation`: atestación firmada del dictamen, ligada a la vía, la sociedad,
-      los digests SHA-256 de las fuentes primarias releídas y la huella del dictamen.
-    - `seen_nonces` y `other_actor_credential_refs` los aporta el consumidor desde
-      su ledger; `verify_signature(key_id, payload, signature)` desde la custodia de
-      claves. Sin verificador no se acredita ninguna firma.
+    - `route`: contrato de la vía (`SCHEMA_VERSION`); `author`: `AuthorProvenance`
+      exacta del autor (familia conocida, actor canónico, credencial opaca de 16 hex).
+    - `attestation`: atestación firmada del dictamen (`ATTESTATION_VERSION`), ligada a
+      la vía, la sociedad, el autor exacto, el digest del objeto auditado, los digests
+      SHA-256 de las fuentes primarias releídas y la huella del dictamen.
+    - `target_digest`, `author`, `company_id` y `primary_source_digests` son valores de
+      confianza del consumidor (su propia relectura), nunca copiados de la atestación.
+    - `seen_nonces` (set/frozenset/list/tuple de nonces exactos; puede estar vacío) y
+      `other_actor_credential_refs` (misma forma, referencias de 16 hex, nunca vacío:
+      omitirlo no equivale a «ningún otro actor») los aporta el consumidor desde su
+      ledger e inventario; `verify_signature(key_id, payload, signature)` desde la
+      custodia de claves. Sin verificador no se acredita ninguna firma.
     """
-    reasons, route_fp = _route_reasons(route, other_actor_credential_refs)
+    reasons, route_fp = _route_reasons(route, _exact_set(other_actor_credential_refs, _REF_RE))
     if route_fp is not None:
         reasons += _independence_reasons(route, author)
         reasons += _attestation_reasons(
-            route, attestation, company_id=company_id, primary_source_digests=primary_source_digests,
-            dictamen=dictamen, now=now, seen_nonces=seen_nonces, verify_signature=verify_signature,
+            route, attestation, author=author, target_digest=target_digest, company_id=company_id,
+            primary_source_digests=primary_source_digests,
+            dictamen=dictamen, now=now, seen_nonces=_exact_set(seen_nonces, _NONCE_RE),
+            verify_signature=verify_signature,
         )
     unique = tuple(dict.fromkeys(reasons))
     if _REJECT_SELF.intersection(unique):
@@ -267,7 +356,7 @@ def evaluate_subscription_audit(
 
 def _validate_authorized(authorized: Mapping[str, str]) -> None:
     for route_id, route_fp in authorized.items():
-        if not _text(route_id) or not (isinstance(route_fp, str) and _DIGEST_RE.match(route_fp)):
+        if not _exact(_SLUG_RE, route_id) or not _exact(_DIGEST_RE, route_fp):
             raise ValueError("AUTHORIZED_SUBSCRIPTION_ROUTES: entrada mal formada")
 
 
