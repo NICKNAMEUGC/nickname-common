@@ -11,7 +11,7 @@ Módulos:
   - ai_policy: política del plano IA por clase de trabajo (fuente canónica)
 """
 
-__version__ = "0.2.0"
+__version__ = "0.2.3"
 
 from nickname_common.config import load_config
 from nickname_common.health import DeepHealthChecker

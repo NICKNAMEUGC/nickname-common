@@ -84,7 +84,7 @@ from nickname_common.fingerprint import fingerprint, idempotency_key
 - En OpenRouter el razonamiento de Gemini 3.x es obligatorio (`reasoning.enabled=false` → 400): los tiers `gemini_flash`/`gemini_flash_lite` salen con `reasoning.effort="low"` por defecto, también en `complete()` legado (0 tokens de razonamiento medidos; sin eso los 16 tokens por defecto de `complete()` se los comería el razonamiento). `gemini_pro` conserva el dinámico.
 - xAI Fase 1 (dry): `complete(tier, messages, ...)` solo para `grok_*`. Sin `XAI_API_KEY` o sin `NK_XAI_LIVE=1` falla cerrado y no llama a la red. Tests inyectan `http_post`. Grok no cubre embeddings ni imagen (`capabilities()`).
 - **Cascada de fallback de `complete()` LEGADO** (mandato 2026-08-31, `.ag/decisions_log.md` → LLM-FALLBACK-OPENROUTER-MANDATORY): con `NK_ROUTER=openrouter`, un fallo de TRANSPORTE (HTTP ≥400, red, timeout, o falta de `OPENROUTER_API_KEY`) cae al siguiente proveedor con credencial: `openrouter → gemini_directo (solo tiers gemini) → openai → anthropic`. Un 200 con JSON inválido NO encadena (`parsed_json=None` como siempre). `LLMResult.provider` etiqueta el leg real: `openrouter:google` / `google-direct` / `openai-fallback` / `anthropic-fallback`. Si todo falla: `CascadeExhausted` (hereda de `ProviderNotConfigured`) con la cadena de intentos sin contenido. Los legs openai/anthropic cruzan familia POR DISEÑO (el guard L-014 es de overrides de env, no de la cascada). Embeddings/imagen siguen sin enrutarse ni fallbackearse; el leg anthropic no tiene `response_format` nativo — schema por instrucción de sistema + parseo.
-- **Plano IA — `ai_policy.py` es la FUENTE CANÓNICA de la política por clase de trabajo** (SPEC-AI-PLANE-20261017 §4; decisiones D1, D2, D3, D4 y D-A de Diego del 2026-10-17). Vive en este paquete y no en un YAML de `apps-config` porque los servicios de Railway no tienen ese repo; cualquier export (broker, Command Center) se genera con `ai_policy.as_dict()`. Clases: `clasificacion_masiva`, `cliente_dinero_tiempo_real`, `cliente_dinero_asincrono`, `codigo`, `revision`, `contexto_largo`, `coordinacion`, `embeddings`, `imagen`, `agente_departamento` (2026-11-14: un único paso `claude_opus@anthropic_direct`, sin caída a ningún otro proveedor ni modelo), `auditoria_ejecutiva` (política `2026-12-14.1`, SPEC-OFICINA-EJECUTIVA-CHAT-20261214 §6: `gpt_quality@openai_direct` → `gpt_quality@openrouter`, sin paso Claude ni cadena de suscripción, con la regla `auditor_independiente_del_autor`, que ejecuta `complete_for` y que `validate()` solo admite en clases `lane=api` sin suscripción). Cada una declara `lane` (`api` | `subscription`), `api_chain` (pasos `{tier, via}`, vía ∈ `openrouter` / `anthropic_direct` / `openai_direct` / `gemini_direct`) y `subscription_chain` (CLIs `claude` / `codex` / `agy` / `grok` para el broker de la ola 4; `agy` es Antigravity CLI, que sustituye a Gemini CLI desde la política 2026-10-20.1 porque Google la cerró a las cuentas particulares; la regla «familia distinta a la del autor» de `revision` la aplica el broker). Se valida al cargar `nickname_common.llm` (que importa `ai_policy` al final): tier inexistente, vía incoherente con la familia, embeddings/imagen por OpenRouter o una lista D-A mal formada rompen el arranque, no la primera llamada. La política habla de tiers, nunca de modelos. Orden de las cadenas (D2 + SPEC §4): `claude_*@openrouter` es la vía normal de Claude (BYOK, crédito Team) y va primero; en Gemini y GPT, que no tienen crédito, la vía directa va antes y `@openrouter` queda como último recurso medido. `codigo` no tiene cadena API: su último recurso OpenRouter con cuota agotada es la regla de broker `openrouter_ultimo_recurso_cuota_agotada`.
+- **Plano IA — `ai_policy.py` es la FUENTE CANÓNICA de la política por clase de trabajo** (SPEC-AI-PLANE-20261017 §4; decisiones D1, D2, D3, D4 y D-A de Diego del 2026-10-17). Vive en este paquete y no en un YAML de `apps-config` porque los servicios de Railway no tienen ese repo; cualquier export (broker, Command Center) se genera con `ai_policy.as_dict()`. Clases: `clasificacion_masiva`, `cliente_dinero_tiempo_real`, `cliente_dinero_asincrono`, `codigo`, `revision`, `contexto_largo`, `coordinacion`, `embeddings`, `imagen`, `agente_departamento` (2026-11-14: un único paso `claude_opus@anthropic_direct`, sin caída a ningún otro proveedor ni modelo), `auditoria_ejecutiva` (política `2026-12-14.1`, SPEC-OFICINA-EJECUTIVA-CHAT-20261214 §6: `gpt_quality@openai_direct` → `gpt_quality@openrouter`, sin paso Claude ni cadena de suscripción, con la regla `auditor_independiente_del_autor`, que ejecuta `complete_for` y que `validate()` solo admite en clases `lane=api` sin suscripción), `razonamiento_ejecutivo` (política `2026-12-19.1`, orden E4 de Diego 02233f4c: `lane=subscription`, `api_chain` vacía, `subscription_chain` exclusivamente CLI `claude`, sin fallback ni reglas de broker; `complete_for` la rechaza con `ClassNotApiExecutable`; el broker de Apps genera su config desde `as_dict()`). Cada una declara `lane` (`api` | `subscription`), `api_chain` (pasos `{tier, via}`, vía ∈ `openrouter` / `anthropic_direct` / `openai_direct` / `gemini_direct`) y `subscription_chain` (CLIs `claude` / `codex` / `agy` / `grok` para el broker de la ola 4; `agy` es Antigravity CLI, que sustituye a Gemini CLI desde la política 2026-10-20.1 porque Google la cerró a las cuentas particulares; la regla «familia distinta a la del autor» de `revision` la aplica el broker). Se valida al cargar `nickname_common.llm` (que importa `ai_policy` al final): tier inexistente, vía incoherente con la familia, embeddings/imagen por OpenRouter o una lista D-A mal formada rompen el arranque, no la primera llamada. La política habla de tiers, nunca de modelos. Orden de las cadenas (D2 + SPEC §4): `claude_*@openrouter` es la vía normal de Claude (BYOK, crédito Team) y va primero; en Gemini y GPT, que no tienen crédito, la vía directa va antes y `@openrouter` queda como último recurso medido. `codigo` no tiene cadena API: su último recurso OpenRouter con cuota agotada es la regla de broker `openrouter_ultimo_recurso_cuota_agotada`.
 - **D-A (híbrido)**: Claude sale por OpenRouter con BYOK hacia la organización de Anthropic (lo absorbe el crédito de API del plan Team; cifra y cuenta en la SPEC §0) y cada agente conserva su clave OpenRouter con tope diario. Ese tope solo cubre el gasto BYOK si la clave tiene `includeByokInLimit: true` (lo fija la política de una clave por agente de `.ag/api/credentials_map.md`; comprobarlo en cada clave con `GET /api/v1/key` antes de contar con él). Además, `claude_sonnet@anthropic_direct` es el respaldo si OpenRouter cae, y la clave sola NO lo autoriza (la misma `ANTHROPIC_API_KEY` compartida existe en otros servicios, ver `credentials_map.md`): el paso exige además que `NK_AGENT_NAME` esté en `ai_policy.ANTHROPIC_DIRECT_AUTHORIZED` — por decisión de Diego, `nickname-recobro-agent`, `nickname-facturas-agent`, en `nickname-odoo-agent` solo los jobs CFO (`job_id` que empiece por `cfo`) y, desde el 2026-11-14 (política `2026-11-14.1`), los doce servicios de departamento virtual solo con los jobs `resumen_parte` y `agente_responsable` (clase `agente_departamento`; el esfuerzo de `reasoning={"effort": …}` llega a la API como `output_config.effort`). Si no, se salta con `no-autorizado-D-A`. El BYOK se configura en la cuenta de OpenRouter, no en código.
 - **`complete_for(clase, messages, *, guard, budget_exempt=None, json_schema=None, max_tokens=1024, temperature=None, http_post=None, timeout=30, service/job_id/run_id/reason, tier=None, stop=None, json_schema_strict=True, data_collection="deny", reasoning=None, byok_provider_order=True, author=None, actor=None)`** — la puerta nueva. Recorre la `api_chain` de la clase reutilizando los legs de la cascada:
   - Antes de tocar red o presupuesto se resuelve el modelo de todos los pasos: un override roto (`NK_MODEL_<TIER>` o `_SLUG`) revienta con `CrossProviderOverrideError`, no encadena.
@@ -203,6 +203,99 @@ if cost is None:
     cost_source = CostSource.CATALOG if cost is not None else CostSource.UNAVAILABLE
 guard.record_call(cost)
 ```
+
+## Libro de uso persistente (`usage_ledger.py`, opt-in)
+Almacén SQLite (stdlib) de intentos LLM para servicios cuyo gasto acumulado se pierde o se duplica al reiniciar. **Nada lo importa ni lo usa por defecto**, sin variables de entorno. Un fichero = un servicio + una moneda. El gasto del mes se proyecta desde `LLMUsageEventV1` completos; no hay forma de sumar un importe suelto.
+
+```python
+import tempfile, uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from nickname_common.models import CostSource, LLMOutcome, LLMUsageEventV1
+from nickname_common.usage_ledger import UsageLedger, UsageLedgerError
+
+ruta = Path(tempfile.mkdtemp()) / "uso.sqlite3"   # directorio privado, ruta absoluta
+# Alta: UNA vez y a mano, nunca al arrancar. Guardar ledger_id fuera del fichero.
+ledger_id = UsageLedger.create(ruta, service="mi-servicio", currency="USD", first_period="2027-01").ledger_id
+# Arranque del servicio: solo reabre; si el fichero falta o es otro, UsageLedgerError.
+ledger = UsageLedger(ruta, ledger_id=ledger_id, service="mi-servicio", currency="USD")
+
+TOPE_MICROS = 5_000_000   # del consumidor; el libro no conoce topes
+
+def comprobar_margen(intento, ahora, primer_intento_autorizado):
+    """Decide el CONSUMIDOR, antes de reservar. La autorización llega de fuera y vale para UN intento."""
+    try:
+        gastado = ledger.month_used_micros(ahora)
+    except UsageLedgerError as exc:
+        if exc.code == "month_without_events" and intento == primer_intento_autorizado:
+            return   # autorizado sin gasto conocido: no equivale a haber gastado 0
+        raise        # pendiente, incierto, libro inválido o mes vacío sin autorización
+    if gastado >= TOPE_MICROS:
+        raise RuntimeError("tope mensual alcanzado")
+
+def registrar(intento, ahora, coste, primer_intento_autorizado=None):
+    ciclo = uuid.uuid4().hex
+    comprobar_margen(intento, ahora, primer_intento_autorizado)
+    ledger.reserve(intento, run_id=ciclo, provider="openrouter:google", at=ahora)  # si lanza, NO llamar
+    evento = LLMUsageEventV1(   # aquí iría el evento completo de ESE intento de red
+        service="mi-servicio", job_id="job", run_id=ciclo, reason="ejemplo", provider="openrouter:google",
+        requested_model="modelo", outcome=LLMOutcome.SERVED, cost_micros=coste, cost_source=CostSource.PROVIDER_RESPONSE)
+    ledger.settle(intento, evento)
+    ledger.settle(intento, evento)   # repetir la confirmación no suma
+
+enero, febrero = datetime(2027, 1, 15, tzinfo=timezone.utc), datetime(2027, 2, 1, tzinfo=timezone.utc)
+primero = uuid.uuid4().hex           # en real, el UUID que fija quien autoriza, no este proceso
+registrar(primero, enero, 41, primer_intento_autorizado=primero)
+registrar(uuid.uuid4().hex, enero, 41)               # ya hay gasto cierto: decide el tope
+print(ledger.month_used_micros(enero))               # 82
+print(ledger.month_usage(febrero).used_micros)       # None: febrero está vacío, no a cero
+```
+
+- Estados: `cost_known` (incluye 0 informado), `cost_unknown`, `outcome_uncertain` (timeout/transporte) y `pending`. Los tres últimos bloquean `month_used_micros` de su mes (`reconciliation_required`); `month_usage` da el recuento y `unresolved()` lo que hay que conciliar.
+- **Mes sin eventos ≠ cero**: `month_used_micros` lanza `month_without_events` y `month_usage` da `used_micros=None` con recuentos a 0. Solo devuelve 0 si hay intentos y todos acreditan 0. Cada mes empieza así, y su primer intento exige una autorización separada, ajena al libro y ligada a un `attempt_id` concreto (de un solo uso: la identidad no se reserva dos veces). El libro no la guarda ni la comprueba, y no hay que fabricar un evento a 0 para desbloquear el mes.
+- **Validez**: cada operación revalida todas las filas con las reglas del alta y el cierre (identidades, proveedor, periodo cubierto, estado, coste y forma de la huella). Una sola inválida, aunque sea de otro mes, da `ledger_invalid` e impide leer y reservar.
+- **No es compatible con `BudgetGuard`**: `record_call` solo entrega un importe y omite los `None`. Pasarlo como `store` bloquea (`STORE_UNAVAILABLE`); no escribir un adaptador que lo sortee. `complete_for` tampoco puede alimentarlo en general: emite un evento por cascada, no por intento, y un paso previo fallido no consta. Conectarlo exige un cambio aparte del transporte.
+- Límites: el gasto es el REGISTRADO, no el total del servicio si hay llamadas por otra vía. `first_period` es una declaración del operador (servicio que ya gastó este mes → el siguiente). Una llamada en curso también es `pending`: bloquea la lectura del mes y no prueba que el proceso muriera. Un `pending` se cierra con su evento; `cost_unknown` y `outcome_uncertain` son definitivos (no hay vía de corrección). En el ejemplo anterior leer y reservar son pasos separados: dos procesos pueden pasar a la vez el tope, y `reserve` no lo comprueba (con 99 de 100, dos reservas de 1 acaban en 101); para eso está la reserva con tope de abajo. No detecta la restauración de una copia antigua del mismo libro ni una edición manual coherente (otro importe, otro mes cubierto o una fila borrada). Que la ruta exista no acredita un volumen persistente: comprobarlo en el destino.
+
+### Reserva con tope (`reserve_within_limit`, opt-in)
+Comprueba el margen y registra el intento en la misma transacción SQLite. Nadie la usa todavía; `reserve` y `settle` no cambian, ni el esquema.
+
+```python
+import tempfile, uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from nickname_common.models import CostSource, LLMOutcome, LLMUsageEventV1
+from nickname_common.usage_ledger import UsageLedger, UsageLedgerError
+
+ledger = UsageLedger.create(   # alta, como arriba: una vez y a mano
+    Path(tempfile.mkdtemp()) / "uso.sqlite3", service="mi-servicio", currency="USD", first_period="2027-01")
+
+def registrar(intento, coste, apertura=None):
+    ciclo = uuid.uuid4().hex
+    ledger.reserve_within_limit(   # si lanza, NO llamar
+        intento, run_id=ciclo, provider="openrouter:google", at=datetime(2027, 1, 15, tzinfo=timezone.utc),
+        period="2027-01", currency="USD",
+        month_limit_micros=100,    # tope vigente, lo fija el consumidor
+        max_cost_micros=41,        # máximo ACOTADO de este intento; si no se conoce, no hay llamada
+        opening_attempt_id=apertura)
+    ledger.settle(intento, LLMUsageEventV1(   # aquí iría el evento completo de ESE intento de red
+        service="mi-servicio", job_id="job", run_id=ciclo, reason="ejemplo", provider="openrouter:google",
+        requested_model="modelo", outcome=LLMOutcome.SERVED, cost_micros=coste, cost_source=CostSource.PROVIDER_RESPONSE))
+
+primero = uuid.uuid4().hex         # en real, el UUID que fija quien autoriza abrir el mes, no este proceso
+registrar(primero, 41, apertura=primero)
+registrar(uuid.uuid4().hex, 41)    # mes ya abierto: sin apertura
+try:
+    registrar(uuid.uuid4().hex, 41)
+except UsageLedgerError as exc:
+    rechazo = exc.code             # month_limit_exceeded: 82 + 41 > 100
+```
+
+- Admite si gasto cierto del mes + `max_cost_micros` ≤ `month_limit_micros`. Ambos, enteros positivos en micros; `period` y `currency` deben coincidir con el mes UTC de `at` y con el libro. Ese mes se calcula una sola vez, con una única lectura del desfase: el admitido es el registrado (solo en esta vía; `reserve` y las lecturas no cambian). No estima precios ni guarda el tope o el máximo.
+- **Un intento en curso como mucho**: cualquier `pending`, `cost_unknown` u `outcome_uncertain` del libro, **también de otro mes**, da `reconciliation_required` (más estricto que `month_used_micros`, que mira solo su mes). Nada se libera por tiempo. Como `cost_unknown` y `outcome_uncertain` no tienen vía de corrección, uno solo cierra esta vía en ese libro hasta que exista una conciliación, que es un cambio aparte.
+- **Mes vacío**: exige `opening_attempt_id`, la referencia externa a ESE primer intento (si es otro, `opening_mismatch`). En un mes con intentos se rechaza (`month_already_opened`): no es un permiso ordinario. No acredita gasto cero; quien autoriza responde del gasto previo que el libro no ve.
+- **Una unidad de gasto = un único libro completo**. No protege una credencial o un tope repartidos entre varios libros, ni las llamadas que salgan por `reserve` sin tope o sin pasar por el libro.
+- El libro no acredita la autoridad ni la vigencia del tope y de la apertura, que `at` sea la hora real, que el máximo sea cierto ni el límite efectivo del proveedor. Si el coste real supera el máximo declarado, se registra tal cual y puede rebasar el tope; la siguiente reserva ya lo cuenta.
 
 ## Env vars (del consumidor)
 | Variable | Módulo | Default |
