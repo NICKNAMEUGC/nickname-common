@@ -30,23 +30,26 @@ contrato del piloto (cuenta Codex Free exclusiva, canal `codex` `included_free`,
 `route_id = "cesar-free-" + slug.replace("_", "-")` y `terms_admitted_ref`. Las huellas se derivaron en el Mini con la
 `credential_ref` real, que no vive en este repo. `cesar-free-management` no cambia.
 
-| Vía (`route_id`) | Ámbito (`ROUTE_BINDINGS`, singleton) | Autor exacto (`anthropic` /) |
+| Vía (`route_id`) | Ámbito (`ROUTE_BINDINGS`, singleton) | Autor exacto (`anthropic` /) y objeto técnico auditado |
 |---|---|---|
 | `cesar-free-nickname-media` | Odoo `12` | `cto_ai_ops` |
 | `cesar-free-onne-efficiency` | Odoo `1` | `cto_ai_ops` |
-| `cesar-free-hawkx-group` | Odoo `4` | `cfo_finance_grc` (previsto, sobre disponibilidad de parte sin importes) |
-| `cesar-free-lenker-auto` | Odoo `3` | `cfo_finance_grc` (previsto, ídem) |
-| `cesar-free-nickname-capital` | Odoo `13` | `cfo_finance_grc` (previsto, ídem) |
-| `cesar-free-prospera-biotech` | `"prospera_biotech"` (`str`) | `cso_regulatory_safety_prospera` (previsto, sobre disponibilidad de sonda técnica) |
+| `cesar-free-hawkx-group` | Odoo `4` | `cfo_finance_grc` (Pedro): solo disponibilidad de parte, referencia y corte, sin cifras ni importes |
+| `cesar-free-lenker-auto` | Odoo `3` | `cfo_finance_grc` (Pedro): ídem |
+| `cesar-free-nickname-capital` | Odoo `13` | `cfo_finance_grc` (Pedro): ídem |
+| `cesar-free-prospera-biotech` | `"prospera_biotech"` (`str`) | `cso_regulatory_safety_prospera` (Antonio): solo disponibilidad de la sonda técnica en su ámbito, sin ciencia |
 
-Los actores de HawkX, Lenker, Capital y Próspera están **pendientes de confirmación final de Diego antes de publicar**.
+El objeto de esas cuatro vías es deliberadamente limitado: el dictamen de César no ve cifras, importes ni contenido científico, solo
+disponibilidad, referencia y corte (HawkX, Lenker, Capital) o disponibilidad de la sonda técnica (Próspera). Los dos actores
+los confirmó la coordinación tras lecturas reales y con la autoridad de los productores de origen.
 
 **Próspera** no es una sociedad Odoo acreditada: `CESAR_COMPANY_IDS` sigue siendo `{1, 2, 3, 4, 12, 13}` (enteros). Su única
 vía admite el `str` literal exacto `prospera_biotech` en la invocación (`company_id`), en el binding y en la atestación
 firmada; un entero, `bool`, `float`, un alias (mayúsculas, espacios, guiones, salto de línea) u otro ámbito no coincide
 (`sociedad-denegada` / `sociedad-no-coincide`, o `faltan-datos` por el camino legado). El literal sobre cualquier otra vía
-da `REJECTED` (`sociedad-denegada`). Un binding solo puede ser un conjunto de enteros de `CESAR_COMPANY_IDS` o exactamente
-`{"prospera_biotech"}`; cualquier mezcla revienta al importar. La validación de IDs legada no cambia.
+da `REJECTED` (`sociedad-denegada`). `RouteBinding.company_ids` es `frozenset[int | str]`, pero al importar `_validate_authorized` exige que la única vía con el
+singleton `{"prospera_biotech"}` sea `cesar-free-prospera-biotech` y que esa vía no tenga otro ámbito; cualquier otra vía solo
+admite enteros de `CESAR_COMPANY_IDS` (un alias `str` en otra vía, o un entero en la de Próspera, revienta). La validación de IDs legada no cambia.
 
 ## Estado previo (2026-12-23, antes del pin): Codex Free verificado en el CLI
 

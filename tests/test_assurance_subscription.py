@@ -1008,9 +1008,45 @@ def test_scope_desconocido_en_texto_sigue_el_camino_legado(autorizada):
     assert (d.outcome, d.reasons) == (asub.AUDIT_PENDING, ("faltan-datos",))
 
 
-def test_validacion_de_ambito_prospera():
-    ok = asub.RouteBinding(frozenset({_PROSPERA}), "anthropic", "cso_regulatory_safety_prospera", "0" * 64)
-    asub._validate_authorized({"via": "0" * 64}, {"via": ok})  # no lanza
+def _ambito(ids, actor="cso_regulatory_safety_prospera"):
+    return asub.RouteBinding(ids, "anthropic", actor, "0" * 64)
+
+
+def test_validacion_de_ambito_prospera_solo_en_su_via():
+    assert asub.PROSPERA_ROUTE_ID == "cesar-free-prospera-biotech" and asub.PROSPERA_ROUTE_ID in _SIETE
+    asub._validate_authorized({asub.PROSPERA_ROUTE_ID: "0" * 64}, {asub.PROSPERA_ROUTE_ID: _ambito(frozenset({_PROSPERA}))})
+    asub._validate_authorized(asub.AUTHORIZED_SUBSCRIPTION_ROUTES)  # el arranque real sigue siendo válido
+
+
+@pytest.mark.parametrize("route_id", ["via", "cesar-free-management", *[r for r in _SIETE if r != "cesar-free-prospera-biotech"]])
+def test_singleton_str_en_otra_via_revienta_al_arrancar(route_id):
+    with pytest.raises(ValueError):
+        asub._validate_authorized({route_id: "0" * 64}, {route_id: _ambito(frozenset({_PROSPERA}))})
+
+
+@pytest.mark.parametrize("alias", ["Prospera_biotech", "prospera-biotech", " prospera_biotech", "prospera_biotech\n",
+                                   "PROSPERA_BIOTECH", "prospera", "otro_scope", "2"])
+@pytest.mark.parametrize("route_id", ["via", "cesar-free-nickname-media", "cesar-free-onne-efficiency"])
+def test_alias_str_en_otra_via_revienta_al_arrancar(route_id, alias):
+    with pytest.raises(ValueError):
+        asub._validate_authorized({route_id: "0" * 64}, {route_id: _ambito(frozenset({alias}), "cto_ai_ops")})
+
+
+@pytest.mark.parametrize("ids", [frozenset({2}), frozenset({12}), frozenset({1, 2, 3, 4, 12, 13}), frozenset({14}),
+                                 frozenset({_PROSPERA, 2}), frozenset({"Prospera_biotech"}), frozenset({"otro_scope"})])
+def test_via_de_prospera_solo_admite_su_singleton_str(ids):
+    with pytest.raises(ValueError):
+        asub._validate_authorized({asub.PROSPERA_ROUTE_ID: "0" * 64}, {asub.PROSPERA_ROUTE_ID: _ambito(ids)})
+
+
+@pytest.mark.parametrize("route_id", ["via", "cualquier-nombre-generico", "cesar-free-management"])
+def test_via_generica_con_enteros_sigue_valida(route_id):
+    asub._validate_authorized({route_id: "0" * 64}, {route_id: _ambito(frozenset({2}), "cto_ai_ops")})
+    asub._validate_authorized({route_id: "0" * 64}, {route_id: _ambito(asub.CESAR_COMPANY_IDS, "cto_ai_ops")})
+
+
+def test_el_tipo_de_ambito_admite_int_y_str():
+    assert asub.RouteBinding.__annotations__["company_ids"] == "frozenset[int | str]"
 
 
 @pytest.mark.parametrize("ids", [

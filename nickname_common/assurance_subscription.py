@@ -73,7 +73,7 @@ class RouteBinding:
     pública Ed25519 en bruto (32 bytes) del firmante: el verificador del consumidor debe
     resolver `signer_key_id` a una clave con ese pin."""
 
-    company_ids: frozenset[int]
+    company_ids: frozenset[int | str]
     author_family: str
     author_actor: str
     signer_public_key_sha256: str
@@ -83,6 +83,7 @@ class RouteBinding:
 # CESAR_COMPANY_IDS. Solo la vía `cesar-free-prospera-biotech` lo admite, como este str literal
 # exacto (invocación, binding y atestación firmada); en cualquier otra vía queda denegado.
 PROSPERA_SCOPE = "prospera_biotech"
+PROSPERA_ROUTE_ID = "cesar-free-prospera-biotech"
 # SHA-256 de la clave pública Ed25519 en bruto de César (mismo pin que el piloto).
 _PIN_CESAR = "ddc75dcb2c5967fe9505dc2f1e4411f95fcba748437a84ca9cbc9224444a63c9"
 
@@ -93,8 +94,10 @@ ROUTE_BINDINGS: Mapping[str, RouteBinding] = MappingProxyType({
         author_actor="cto_ai_ops",
         signer_public_key_sha256="ddc75dcb2c5967fe9505dc2f1e4411f95fcba748437a84ca9cbc9224444a63c9",
     ),
-    # Una sociedad exacta por vía. Actores de autor previstos para HawkX, Lenker, Capital y
-    # Próspera: pendientes de confirmación final de Diego antes de publicar.
+    # Una sociedad exacta por vía. El objeto técnico auditado en las cuatro últimas es limitado:
+    # `cfo_finance_grc` (Pedro) solo disponibilidad de parte, referencia y corte, sin cifras ni
+    # importes; `cso_regulatory_safety_prospera` (Antonio) solo disponibilidad de la sonda técnica
+    # en su ámbito, sin ciencia.
     "cesar-free-nickname-media": RouteBinding(
         company_ids=frozenset({12}), author_family="anthropic", author_actor="cto_ai_ops",
         signer_public_key_sha256=_PIN_CESAR),
@@ -467,9 +470,11 @@ def _validate_authorized(authorized: Mapping[str, str], bindings: Mapping[str, R
         if not _exact(_SLUG_RE, route_id) or not _exact(_DIGEST_RE, route_fp):
             raise ValueError("AUTHORIZED_SUBSCRIPTION_ROUTES: entrada mal formada")
         b = bindings.get(route_id)
+        # El singleton str solo puede ser la vía de Próspera y esa vía solo puede tenerlo; el resto
+        # (cualquier route_id, también los genéricos de prueba) son enteros de CESAR_COMPANY_IDS.
         if not (isinstance(b, RouteBinding) and isinstance(b.company_ids, frozenset) and b.company_ids
-                and (b.company_ids == frozenset({PROSPERA_SCOPE})
-                     or (all(_is_id(c) for c in b.company_ids) and b.company_ids <= CESAR_COMPANY_IDS))
+                and (b.company_ids == frozenset({PROSPERA_SCOPE}) if route_id == PROSPERA_ROUTE_ID
+                     else all(_is_id(c) for c in b.company_ids) and b.company_ids <= CESAR_COMPANY_IDS)
                 and b.author_family in AUTHOR_FAMILIES and _exact(_SLUG_RE, b.author_actor)
                 and _exact(_DIGEST_RE, b.signer_public_key_sha256)):
             raise ValueError("ROUTE_BINDINGS: vía autorizada sin ámbito válido")
