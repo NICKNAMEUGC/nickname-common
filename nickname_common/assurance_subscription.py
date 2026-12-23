@@ -54,6 +54,15 @@ AUTHORIZED_SUBSCRIPTION_ROUTES: Mapping[str, str] = MappingProxyType({
     # financieros ni gasto. Cuenta Codex Free exclusiva (`included_free`); la huella cubre
     # la `credential_ref` real, que no vive en este repo.
     "cesar-free-management": "50b69a938efbd41b62b11f07ba2d131408aec5d037970ad0b187b0c9479cf97b",
+    # WI-E4-CESAR-DICTAMEN-SIETE-20261223: Diego extiende el mismo dictamen independiente, una
+    # sociedad por vía, a las demás sociedades del grupo (mismo contrato que el piloto salvo
+    # `route_id` y `terms_admitted_ref`). Huellas derivadas del Mini; sin `credential_ref` en Git.
+    "cesar-free-nickname-media": "7c7928290ecfe1a677dd07be9ec6370b7ab5321d7b44473812be63253008c18a",
+    "cesar-free-onne-efficiency": "82568701d26f0edf558ee9ac69d928ba4e9fc9512393aefd1656866b7a23b843",
+    "cesar-free-hawkx-group": "35d6dd3fef75796def66e9d7070b8ae9644c4c9a1d1538315d2f4c41501f4435",
+    "cesar-free-lenker-auto": "108216899514cab5099f7fb7383fbfd649a71301565bb1f54a11d718f3624a3b",
+    "cesar-free-nickname-capital": "4828715e63e535089d73f434399b49c05ce9384e18d54d281d6aa85f69c95760",
+    "cesar-free-prospera-biotech": "1a642800b53ab30a66d02ac03fecc1085657ea91e94366f6c174ce45e683b351",
 })
 
 
@@ -64,11 +73,19 @@ class RouteBinding:
     pública Ed25519 en bruto (32 bytes) del firmante: el verificador del consumidor debe
     resolver `signer_key_id` a una clave con ese pin."""
 
-    company_ids: frozenset[int]
+    company_ids: frozenset[int | str]
     author_family: str
     author_actor: str
     signer_public_key_sha256: str
 
+
+# Ámbito de Próspera: no es una sociedad Odoo acreditada, así que NO es un entero y no entra en
+# CESAR_COMPANY_IDS. Solo la vía `cesar-free-prospera-biotech` lo admite, como este str literal
+# exacto (invocación, binding y atestación firmada); en cualquier otra vía queda denegado.
+PROSPERA_SCOPE = "prospera_biotech"
+PROSPERA_ROUTE_ID = "cesar-free-prospera-biotech"
+# SHA-256 de la clave pública Ed25519 en bruto de César (mismo pin que el piloto).
+_PIN_CESAR = "ddc75dcb2c5967fe9505dc2f1e4411f95fcba748437a84ca9cbc9224444a63c9"
 
 ROUTE_BINDINGS: Mapping[str, RouteBinding] = MappingProxyType({
     "cesar-free-management": RouteBinding(
@@ -77,6 +94,28 @@ ROUTE_BINDINGS: Mapping[str, RouteBinding] = MappingProxyType({
         author_actor="cto_ai_ops",
         signer_public_key_sha256="ddc75dcb2c5967fe9505dc2f1e4411f95fcba748437a84ca9cbc9224444a63c9",
     ),
+    # Una sociedad exacta por vía. El objeto técnico auditado en las cuatro últimas es limitado:
+    # `cfo_finance_grc` (Pedro) solo disponibilidad de parte, referencia y corte, sin cifras ni
+    # importes; `cso_regulatory_safety_prospera` (Antonio) solo disponibilidad de la sonda técnica
+    # en su ámbito, sin ciencia.
+    "cesar-free-nickname-media": RouteBinding(
+        company_ids=frozenset({12}), author_family="anthropic", author_actor="cto_ai_ops",
+        signer_public_key_sha256=_PIN_CESAR),
+    "cesar-free-onne-efficiency": RouteBinding(
+        company_ids=frozenset({1}), author_family="anthropic", author_actor="cto_ai_ops",
+        signer_public_key_sha256=_PIN_CESAR),
+    "cesar-free-hawkx-group": RouteBinding(
+        company_ids=frozenset({4}), author_family="anthropic", author_actor="cfo_finance_grc",
+        signer_public_key_sha256=_PIN_CESAR),
+    "cesar-free-lenker-auto": RouteBinding(
+        company_ids=frozenset({3}), author_family="anthropic", author_actor="cfo_finance_grc",
+        signer_public_key_sha256=_PIN_CESAR),
+    "cesar-free-nickname-capital": RouteBinding(
+        company_ids=frozenset({13}), author_family="anthropic", author_actor="cfo_finance_grc",
+        signer_public_key_sha256=_PIN_CESAR),
+    "cesar-free-prospera-biotech": RouteBinding(
+        company_ids=frozenset({PROSPERA_SCOPE}), author_family="anthropic",
+        author_actor="cso_regulatory_safety_prospera", signer_public_key_sha256=_PIN_CESAR),
 })
 
 # Familia de modelo de cada CLI de suscripción (misma nomenclatura que
@@ -111,7 +150,8 @@ PAID_API_ENV = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY",
 # de Apps@ed20b788 y `contratos/odoo_companies_v1.json` de Oficina@f684b235. Cualquier
 # otro entero, aunque coincida con la atestación, queda fuera. DENIED_COMPANY_IDS
 # (8 ROOM SERVICE, 14 PBS) sigue denegado siempre. Próspera no tiene sociedad Odoo
-# acreditada: no entra hasta que la tenga (nunca vía PBS ni con un entero supuesto).
+# acreditada: nunca entra aquí (ni vía PBS ni con un entero supuesto); solo `PROSPERA_SCOPE`
+# en su vía específica.
 CESAR_COMPANY_IDS = frozenset({1, 2, 3, 4, 12, 13})
 # Ventana máxima de validez de una atestación y tolerancia de reloj.
 MAX_VALIDITY = timedelta(hours=24)
@@ -273,6 +313,17 @@ def _independence_reasons(route: Mapping[str, Any], author: Any) -> list[str]:
     return reasons
 
 
+def _is_prospera_scope(route: Mapping[str, Any], company_id: Any) -> bool:
+    """Caso exacto de Próspera: el str literal sobre la vía cuyo binding lo contiene."""
+    if not (isinstance(company_id, str) and company_id == PROSPERA_SCOPE):
+        return False
+    route_id = route.get("route_id")
+    if not (isinstance(route_id, str) and route_id in AUTHORIZED_SUBSCRIPTION_ROUTES):
+        return False
+    binding = ROUTE_BINDINGS.get(route_id)
+    return binding is not None and PROSPERA_SCOPE in binding.company_ids
+
+
 def _attestation_reasons(
     route: Mapping[str, Any], att: Any, *, author: Any, target_digest: Any, company_id: Any,
     primary_source_digests: Iterable[str], dictamen: Any, now: Any, seen_nonces: frozenset[str] | None,
@@ -297,7 +348,10 @@ def _attestation_reasons(
             and "company_id" in att and isinstance(att.get("author"), Mapping)
             and _exact(_DIGEST_RE, att.get("target_digest")) and issued and expires):
         return ["faltan-datos"]
-    if not _is_id(company_id):
+    if _is_prospera_scope(route, company_id):
+        if att.get("company_id") != company_id:
+            reasons.append("sociedad-no-coincide")
+    elif not _is_id(company_id):
         reasons.append("faltan-datos")
     elif company_id in DENIED_COMPANY_IDS or company_id not in CESAR_COMPANY_IDS:
         reasons.append("sociedad-denegada")
@@ -350,6 +404,8 @@ def _binding_reasons(route: Mapping[str, Any], *, author: Any, company_id: Any) 
         return ["via-no-autorizada"]
     reasons = []
     if _is_id(company_id) and company_id not in binding.company_ids:
+        reasons.append("sociedad-denegada")
+    elif isinstance(company_id, str) and company_id == PROSPERA_SCOPE and PROSPERA_SCOPE not in binding.company_ids:
         reasons.append("sociedad-denegada")
     a = _author_fields(author)  # sin procedencia válida ya queda pendiente
     if a is not None and (a["family"], a["actor"]) != (binding.author_family, binding.author_actor):
@@ -414,8 +470,11 @@ def _validate_authorized(authorized: Mapping[str, str], bindings: Mapping[str, R
         if not _exact(_SLUG_RE, route_id) or not _exact(_DIGEST_RE, route_fp):
             raise ValueError("AUTHORIZED_SUBSCRIPTION_ROUTES: entrada mal formada")
         b = bindings.get(route_id)
+        # El singleton str solo puede ser la vía de Próspera y esa vía solo puede tenerlo; el resto
+        # (cualquier route_id, también los genéricos de prueba) son enteros de CESAR_COMPANY_IDS.
         if not (isinstance(b, RouteBinding) and isinstance(b.company_ids, frozenset) and b.company_ids
-                and all(_is_id(c) for c in b.company_ids) and b.company_ids <= CESAR_COMPANY_IDS
+                and (b.company_ids == frozenset({PROSPERA_SCOPE}) if route_id == PROSPERA_ROUTE_ID
+                     else all(_is_id(c) for c in b.company_ids) and b.company_ids <= CESAR_COMPANY_IDS)
                 and b.author_family in AUTHOR_FAMILIES and _exact(_SLUG_RE, b.author_actor)
                 and _exact(_DIGEST_RE, b.signer_public_key_sha256)):
             raise ValueError("ROUTE_BINDINGS: vía autorizada sin ámbito válido")

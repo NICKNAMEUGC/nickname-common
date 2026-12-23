@@ -16,6 +16,18 @@ from nickname_common.fingerprint import fingerprint
 from nickname_common.llm import AuthorProvenance
 
 _NOW = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
+# Seis vías nuevas (WI-E4-CESAR-DICTAMEN-SIETE-20261223): slug → (sociedad, autor, huella derivada del Mini).
+_PROSPERA = "prospera_biotech"
+_SIETE_DATOS = {
+    "nickname_media": (12, "cto_ai_ops", "7c7928290ecfe1a677dd07be9ec6370b7ab5321d7b44473812be63253008c18a"),
+    "onne_efficiency": (1, "cto_ai_ops", "82568701d26f0edf558ee9ac69d928ba4e9fc9512393aefd1656866b7a23b843"),
+    "hawkx_group": (4, "cfo_finance_grc", "35d6dd3fef75796def66e9d7070b8ae9644c4c9a1d1538315d2f4c41501f4435"),
+    "lenker_auto": (3, "cfo_finance_grc", "108216899514cab5099f7fb7383fbfd649a71301565bb1f54a11d718f3624a3b"),
+    "nickname_capital": (13, "cfo_finance_grc", "4828715e63e535089d73f434399b49c05ce9384e18d54d281d6aa85f69c95760"),
+    "prospera_biotech": (_PROSPERA, "cso_regulatory_safety_prospera",
+                         "1a642800b53ab30a66d02ac03fecc1085657ea91e94366f6c174ce45e683b351"),
+}
+_SIETE = {"cesar-free-" + slug.replace("_", "-"): v for slug, v in _SIETE_DATOS.items()}
 _KEY = b"clave-de-ensayo-no-real"
 _SRC = [hashlib.sha256(b"extracto-banco").hexdigest(), hashlib.sha256(b"libro-mayor").hexdigest()]
 _DICTAMEN = {"conclusion": "sin salvedades", "sociedad": 2}
@@ -92,7 +104,7 @@ def autorizada(monkeypatch):
 
 
 def test_sin_via_autorizada_todo_queda_en_audit_pending():
-    assert set(asub.AUTHORIZED_SUBSCRIPTION_ROUTES) == {"cesar-free-management"}
+    assert set(asub.AUTHORIZED_SUBSCRIPTION_ROUTES) == {"cesar-free-management", *_SIETE}
     d = _eval()
     assert d.outcome == asub.AUDIT_PENDING
     assert d.reasons == ("via-no-autorizada",)
@@ -599,11 +611,12 @@ _CTO = AuthorProvenance(family="anthropic", actor="cto_ai_ops", credential_ref="
 _CTO_DICT = {"family": "anthropic", "actor": "cto_ai_ops", "credential_ref": "bbbbbbbbbbbbbbbb"}
 
 
-def _real_route(route_id=_REAL_ID, billing=asub.INCLUDED_FREE):
+def _real_route(route_id=_REAL_ID, billing=asub.INCLUDED_FREE,
+                admitted="WI-E4-CESAR-DICTAMEN-INDEPENDIENTE-20261223"):
     return {"schema_version": "assurance_subscription_route/v1", "route_id": route_id,
             "channel": {"cli": "codex", "billing": billing,
                         "terms_ref": "https://help.openai.com/en/articles/11369540",
-                        "terms_admitted_ref": "WI-E4-CESAR-DICTAMEN-INDEPENDIENTE-20261223"},
+                        "terms_admitted_ref": admitted},
             "principal": {"actor": "assurance_supervisor", "family": "openai", "credential_ref": "2222222222222222",
                           "account_id": "chatgpt_assurance_cesar", "signer_key_id": _REAL_SIGNER,
                           "pool": False, "dedicated_to": "assurance_supervisor"}}
@@ -628,9 +641,9 @@ def huella_real_sustituida(monkeypatch):
     return route
 
 
-def test_pin_unico_inmutable():
-    assert dict(asub.AUTHORIZED_SUBSCRIPTION_ROUTES) == {
-        _REAL_ID: "50b69a938efbd41b62b11f07ba2d131408aec5d037970ad0b187b0c9479cf97b"}
+def test_pin_de_management_inmutable():
+    assert asub.AUTHORIZED_SUBSCRIPTION_ROUTES[_REAL_ID] == (
+        "50b69a938efbd41b62b11f07ba2d131408aec5d037970ad0b187b0c9479cf97b")
     b = asub.ROUTE_BINDINGS[_REAL_ID]
     assert (b.company_ids, b.author_family, b.author_actor) == (frozenset({2}), "anthropic", "cto_ai_ops")
     assert b.signer_public_key_sha256 == "ddc75dcb2c5967fe9505dc2f1e4411f95fcba748437a84ca9cbc9224444a63c9"
@@ -720,3 +733,328 @@ def test_allowlist_sin_ambito_valido_revienta(binding):
     bindings = {} if binding is None else {"via": binding}
     with pytest.raises(ValueError):
         asub._validate_authorized({"via": "0" * 64}, bindings)
+
+
+# --- Seis vías nuevas, una sociedad por vía (WI-E4-CESAR-DICTAMEN-SIETE-20261223) -------
+# Como en el piloto, la credential_ref real no está en el repo: la huella real nunca coincide con
+# el contrato sintético, así que ELIGIBLE solo se ensaya sustituyendo la huella, NO el ámbito.
+
+_ADMITIDO_SIETE = "WI-E4-CESAR-DICTAMEN-SIETE-20261223"
+_PIN_CESAR = "ddc75dcb2c5967fe9505dc2f1e4411f95fcba748437a84ca9cbc9224444a63c9"
+_VIAS = list(_SIETE)
+_ENTEROS_DEL_GRUPO = [1, 2, 3, 4, 12, 13]
+
+
+def _ruta_siete(route_id):
+    return _real_route(route_id=route_id, admitted=_ADMITIDO_SIETE)
+
+
+def _autor_de(route_id):
+    actor = _SIETE[route_id][1]
+    return (AuthorProvenance("anthropic", actor, "bbbbbbbbbbbbbbbb"),
+            {"family": "anthropic", "actor": actor, "credential_ref": "bbbbbbbbbbbbbbbb"})
+
+
+_UNSET = object()
+
+
+def _eval_via(route_id, *, company_id=_UNSET, att_company=_UNSET, author=None, att_author=None, **kw):
+    cid = _SIETE[route_id][0] if company_id is _UNSET else company_id
+    route = _ruta_siete(route_id)
+    a, a_dict = _autor_de(route_id)
+    att = _att(route, author=dict(att_author or a_dict), company_id=cid if att_company is _UNSET else att_company)
+    kw.setdefault("verify", _verify_real)
+    return _eval(route, att, author=author or a, company_id=cid, **kw)
+
+
+@pytest.fixture
+def huella_sustituida(monkeypatch):
+    """Sustituye solo la huella de la vía en prueba; ROUTE_BINDINGS es el real del módulo."""
+    def _aplicar(route_id):
+        monkeypatch.setattr(asub, "AUTHORIZED_SUBSCRIPTION_ROUTES",
+                            {**asub.AUTHORIZED_SUBSCRIPTION_ROUTES, route_id: fingerprint(_ruta_siete(route_id))})
+    return _aplicar
+
+
+def test_siete_vias_inmutables_y_exactas():
+    assert dict(asub.AUTHORIZED_SUBSCRIPTION_ROUTES) == {
+        _REAL_ID: "50b69a938efbd41b62b11f07ba2d131408aec5d037970ad0b187b0c9479cf97b",
+        **{rid: v[2] for rid, v in _SIETE.items()}}
+    assert set(asub.ROUTE_BINDINGS) == set(asub.AUTHORIZED_SUBSCRIPTION_ROUTES)
+    assert len(set(asub.AUTHORIZED_SUBSCRIPTION_ROUTES.values())) == 7
+    for rid, (cid, actor, _) in _SIETE.items():
+        b = asub.ROUTE_BINDINGS[rid]
+        assert isinstance(b.company_ids, frozenset) and b.company_ids == frozenset({cid})  # singleton
+        assert (b.author_family, b.author_actor, b.signer_public_key_sha256) == ("anthropic", actor, _PIN_CESAR)
+        with pytest.raises(Exception):
+            b.company_ids = frozenset({1})
+    with pytest.raises(TypeError):
+        asub.ROUTE_BINDINGS["otra"] = None
+
+
+def test_route_id_deriva_del_slug():
+    assert set(_SIETE) == {"cesar-free-nickname-media", "cesar-free-onne-efficiency", "cesar-free-hawkx-group",
+                           "cesar-free-lenker-auto", "cesar-free-nickname-capital", "cesar-free-prospera-biotech"}
+
+
+def test_management_identico_al_piloto():
+    b = asub.ROUTE_BINDINGS[_REAL_ID]
+    assert (b.company_ids, b.author_family, b.author_actor, b.signer_public_key_sha256) == (
+        frozenset({2}), "anthropic", "cto_ai_ops", _PIN_CESAR)
+    assert asub.CESAR_COMPANY_IDS == {1, 2, 3, 4, 12, 13} and all(type(c) is int for c in asub.CESAR_COMPANY_IDS)
+    assert asub.PROSPERA_SCOPE == _PROSPERA and _PROSPERA not in asub.CESAR_COMPANY_IDS
+
+
+def test_sin_referencias_reales_de_credencial_en_el_codigo():
+    import re
+    from pathlib import Path
+    for ruta in (Path(asub.__file__), Path(__file__).parent.parent / "docs" / "assurance-subscription-route.md"):
+        assert not re.search(r"(?<![0-9a-f])[0-9a-f]{16}(?![0-9a-f])", ruta.read_text()), ruta.name
+
+
+@pytest.mark.parametrize("route_id", _VIAS)
+def test_via_nueva_con_ref_distinta_de_la_real_queda_pendiente(route_id):
+    d = _eval_via(route_id)
+    assert (d.outcome, d.reasons) == (asub.AUDIT_PENDING, ("via-no-autorizada",))
+
+
+@pytest.mark.parametrize("route_id", _VIAS)
+def test_via_nueva_en_su_ambito_es_elegible(huella_sustituida, route_id):
+    huella_sustituida(route_id)
+    d = _eval_via(route_id)
+    assert (d.outcome, d.reasons) == (asub.ELIGIBLE, ())
+
+
+@pytest.mark.parametrize("route_id", _VIAS)
+def test_via_nueva_solo_acepta_su_huella_exacta(huella_sustituida, route_id):
+    huella_sustituida(route_id)
+    otro = _ruta_siete(route_id)
+    otro["channel"]["terms_admitted_ref"] = "WI-E4-CESAR-DICTAMEN-INDEPENDIENTE-20261223"
+    d = _eval(otro, _att(otro, author=_autor_de(route_id)[1], company_id=_SIETE[route_id][0]),
+              author=_autor_de(route_id)[0], company_id=_SIETE[route_id][0], verify=_verify_real)
+    assert (d.outcome, d.reasons) == (asub.AUDIT_PENDING, ("via-no-autorizada",))
+
+
+@pytest.mark.parametrize("route_id", _VIAS)
+def test_cruce_de_ambitos_entre_vias(huella_sustituida, route_id):
+    huella_sustituida(route_id)
+    propia = _SIETE[route_id][0]
+    for otra in [*_ENTEROS_DEL_GRUPO, 8, 14]:
+        if otra == propia:
+            continue
+        d = _eval_via(route_id, company_id=otra)
+        assert (d.outcome, d.reasons) == (asub.REJECTED, ("sociedad-denegada",)), (route_id, otra)
+    # La sociedad de otra vía no se cuela por la atestación ni por la invocación por separado.
+    otra = 2 if propia != 2 else 1
+    assert _eval_via(route_id, att_company=otra).reasons == ("sociedad-no-coincide",)
+    assert set(_eval_via(route_id, company_id=otra, att_company=propia).reasons) == {
+        "sociedad-no-coincide", "sociedad-denegada"}
+
+
+@pytest.mark.parametrize("route_id", _VIAS)
+@pytest.mark.parametrize("cid", [5, 6, 7, 9, 15, 99])
+def test_id_desconocido_rechazado_en_cada_via(huella_sustituida, route_id, cid):
+    huella_sustituida(route_id)
+    d = _eval_via(route_id, company_id=cid, att_company=cid)
+    assert (d.outcome, d.reasons) == (asub.REJECTED, ("sociedad-denegada",))
+
+
+@pytest.mark.parametrize("route_id", _VIAS)
+@pytest.mark.parametrize("cid", [0, -1, True, 2.0, "2", None])
+def test_id_malformado_nunca_elegible_en_cada_via(huella_sustituida, route_id, cid):
+    huella_sustituida(route_id)
+    d = _eval_via(route_id, company_id=cid)
+    assert d.outcome != asub.ELIGIBLE and "faltan-datos" in d.reasons
+
+
+@pytest.mark.parametrize("route_id", _VIAS)
+def test_via_nueva_otro_autor_aunque_coincida_y_firme(huella_sustituida, route_id):
+    huella_sustituida(route_id)
+    propio = _SIETE[route_id][1]
+    otros = {"cto_ai_ops", "cfo_finance_grc", "cso_regulatory_safety_prospera", "emilia"} - {propio}
+    for actor in otros:
+        d = _eval_via(route_id, author=AuthorProvenance("anthropic", actor, "bbbbbbbbbbbbbbbb"),
+                      att_author={"family": "anthropic", "actor": actor, "credential_ref": "bbbbbbbbbbbbbbbb"})
+        assert (d.outcome, d.reasons) == (asub.REJECTED, ("autor-no-autorizado",)), (route_id, actor)
+    for family in ("gemini", "xai"):
+        d = _eval_via(route_id, author=AuthorProvenance(family, propio, "bbbbbbbbbbbbbbbb"),
+                      att_author={"family": family, "actor": propio, "credential_ref": "bbbbbbbbbbbbbbbb"})
+        assert (d.outcome, d.reasons) == (asub.REJECTED, ("autor-no-autorizado",))
+    d = _eval_via(route_id, author=AuthorProvenance("openai", propio, "bbbbbbbbbbbbbbbb"),
+                  att_author={"family": "openai", "actor": propio, "credential_ref": "bbbbbbbbbbbbbbbb"})
+    assert d.outcome == asub.REJECTED_SELF_AUDIT and {"misma-familia", "autor-no-autorizado"} <= set(d.reasons)
+
+
+@pytest.mark.parametrize("route_id", _VIAS)
+def test_via_nueva_autor_de_la_atestacion_distinto_del_del_consumidor(huella_sustituida, route_id):
+    huella_sustituida(route_id)
+    d = _eval_via(route_id, att_author=dict(_autor_de(route_id)[1], credential_ref="cccccccccccccccc"))
+    assert (d.outcome, d.reasons) == (asub.REJECTED, ("autor-no-coincide",))
+
+
+@pytest.mark.parametrize("route_id", _VIAS)
+def test_via_nueva_conserva_garantias_previas(huella_sustituida, route_id):
+    huella_sustituida(route_id)
+    assert _eval_via(route_id, seen={"n-001"}).reasons == ("repeticion",)
+    assert _eval_via(route_id, seen=None).reasons == ("ledger-nonces-invalido",)
+    assert _eval_via(route_id, others=None).reasons == ("inventario-otros-actores-desconocido",)
+    assert _eval_via(route_id, others={"2222222222222222"}).reasons == ("credencial-de-otro-actor",)
+    assert _eval_via(route_id, verify=None).reasons == ("sin-verificador-de-firma",)
+    assert _eval_via(route_id, now=_NOW + timedelta(hours=2)).reasons == ("caducada",)
+    assert _eval_via(route_id, target=hashlib.sha256(b"otro").hexdigest()).reasons == ("objetivo-no-coincide",)
+    assert _eval_via(route_id, sources=_SRC[:1]).reasons == ("fuente-no-coincide",)
+    d = _eval_via(route_id, dictamen={"conclusion": "otra"})
+    assert (d.outcome, d.reasons) == (asub.REJECTED, ("dictamen-no-coincide",))
+    # Firma de otra clave: no vale.
+    ruta = _ruta_siete(route_id)
+    d = _eval(ruta, _att(ruta, author=_autor_de(route_id)[1], company_id=_SIETE[route_id][0]),
+              author=_autor_de(route_id)[0], company_id=_SIETE[route_id][0], verify=_verify)
+    assert d.outcome == asub.REJECTED and "firma-invalida" in d.reasons
+
+
+@pytest.mark.parametrize("route_id", _VIAS)
+def test_via_nueva_credencial_de_pago_o_cuenta_compartida_rechazada(huella_sustituida, route_id):
+    huella_sustituida(route_id)
+    for over, reason in (({"account_id": "chatgpt_personal"}, "cuenta-pool-o-personal"),
+                         ({"pool": True}, "identidad-compartida"), ({"family": "anthropic"}, "familia-claude")):
+        ruta = _ruta_siete(route_id)
+        ruta["principal"].update(over)
+        d = _eval(ruta, _att(ruta, author=_autor_de(route_id)[1], company_id=_SIETE[route_id][0]),
+                  author=_autor_de(route_id)[0], company_id=_SIETE[route_id][0], verify=_verify_real)
+        assert d.outcome in (asub.REJECTED, asub.REJECTED_SELF_AUDIT) and reason in d.reasons
+    ruta = _ruta_siete(route_id)
+    ruta["principal"]["env"] = "OPENAI_API_KEY"
+    d = _eval(ruta, _att(ruta, author=_autor_de(route_id)[1], company_id=_SIETE[route_id][0]),
+              author=_autor_de(route_id)[0], company_id=_SIETE[route_id][0], verify=_verify_real)
+    assert d.outcome == asub.REJECTED and "api-de-pago" in d.reasons
+
+
+# --- Próspera: str literal exacto, solo en su vía --------------------------------------
+
+_VIA_PROSPERA = "cesar-free-prospera-biotech"
+
+
+def test_prospera_elegible_con_literal_en_invocacion_binding_y_atestacion(huella_sustituida):
+    huella_sustituida(_VIA_PROSPERA)
+    assert asub.ROUTE_BINDINGS[_VIA_PROSPERA].company_ids == frozenset({_PROSPERA})
+    d = _eval_via(_VIA_PROSPERA)
+    assert (d.outcome, d.reasons) == (asub.ELIGIBLE, ())
+
+
+@pytest.mark.parametrize("valor", [
+    True, False, 1, 1.0, 0, None, 14, 2, "Prospera_biotech", "PROSPERA_BIOTECH", "prospera-biotech", " prospera_biotech",
+    "prospera_biotech ", "prospera_biotech\n", "prospera", "prospera_biotech_2", "nickname_management", "",
+    ["prospera_biotech"], ("prospera_biotech",),
+])
+def test_prospera_alias_o_tipo_distinto_en_la_invocacion_no_es_elegible(huella_sustituida, valor):
+    huella_sustituida(_VIA_PROSPERA)
+    d = _eval_via(_VIA_PROSPERA, company_id=valor, att_company=valor)
+    assert d.outcome != asub.ELIGIBLE
+
+
+@pytest.mark.parametrize("valor", [
+    True, 1, 1.0, None, 14, 2, "Prospera_biotech", "prospera-biotech", " prospera_biotech", "prospera_biotech\n",
+    ["prospera_biotech"],
+])
+def test_prospera_alias_en_la_atestacion_firmada_no_coincide(huella_sustituida, valor):
+    huella_sustituida(_VIA_PROSPERA)
+    d = _eval_via(_VIA_PROSPERA, att_company=valor)
+    assert d.outcome == asub.REJECTED and "sociedad-no-coincide" in d.reasons
+
+
+@pytest.mark.parametrize("cid", [*_ENTEROS_DEL_GRUPO, 8, 14, 99])
+def test_prospera_no_admite_enteros_aunque_coincidan_y_firmen(huella_sustituida, cid):
+    huella_sustituida(_VIA_PROSPERA)
+    d = _eval_via(_VIA_PROSPERA, company_id=cid, att_company=cid)
+    assert (d.outcome, d.reasons) == (asub.REJECTED, ("sociedad-denegada",))
+
+
+@pytest.mark.parametrize("route_id", [r for r in _VIAS if r != _VIA_PROSPERA])
+def test_literal_de_prospera_denegado_en_las_demas_vias(huella_sustituida, route_id):
+    huella_sustituida(route_id)
+    d = _eval_via(route_id, company_id=_PROSPERA, att_company=_PROSPERA)
+    # faltan-datos: el literal no es un ID de sociedad en esa vía (camino legado intacto).
+    assert (d.outcome, d.reasons) == (asub.REJECTED, ("faltan-datos", "sociedad-denegada"))
+
+
+def test_literal_de_prospera_denegado_en_management(monkeypatch):
+    route = _real_route()
+    _autorizar(monkeypatch, route, binding=None)
+    d = _eval(route, _att(route, author=_CTO_DICT, company_id=_PROSPERA), author=_CTO, company_id=_PROSPERA,
+              verify=_verify_real)
+    assert d.outcome == asub.REJECTED and "sociedad-denegada" in d.reasons
+
+
+def test_literal_de_prospera_en_via_de_ensayo_con_ambito_entero_no_es_elegible(autorizada):
+    d = _eval(autorizada, _att(autorizada, company_id=_PROSPERA), company_id=_PROSPERA)
+    assert d.outcome == asub.REJECTED and "sociedad-denegada" in d.reasons
+
+
+def test_literal_de_prospera_sin_ambito_en_binding_no_es_elegible(monkeypatch, huella_sustituida):
+    huella_sustituida(_VIA_PROSPERA)
+    monkeypatch.setattr(asub, "ROUTE_BINDINGS", {**asub.ROUTE_BINDINGS, _VIA_PROSPERA: asub.RouteBinding(
+        frozenset({2}), "anthropic", "cso_regulatory_safety_prospera", _PIN_CESAR)})
+    d = _eval_via(_VIA_PROSPERA)
+    assert d.outcome == asub.REJECTED and "sociedad-denegada" in d.reasons
+
+
+def test_literal_de_prospera_en_via_no_autorizada_no_es_elegible():
+    d = _eval_via(_VIA_PROSPERA)
+    assert d.outcome == asub.AUDIT_PENDING and "via-no-autorizada" in d.reasons
+
+
+def test_scope_desconocido_en_texto_sigue_el_camino_legado(autorizada):
+    d = _eval(autorizada, _att(autorizada, company_id="otro_scope"), company_id="otro_scope")
+    assert (d.outcome, d.reasons) == (asub.AUDIT_PENDING, ("faltan-datos",))
+
+
+def _ambito(ids, actor="cso_regulatory_safety_prospera"):
+    return asub.RouteBinding(ids, "anthropic", actor, "0" * 64)
+
+
+def test_validacion_de_ambito_prospera_solo_en_su_via():
+    assert asub.PROSPERA_ROUTE_ID == "cesar-free-prospera-biotech" and asub.PROSPERA_ROUTE_ID in _SIETE
+    asub._validate_authorized({asub.PROSPERA_ROUTE_ID: "0" * 64}, {asub.PROSPERA_ROUTE_ID: _ambito(frozenset({_PROSPERA}))})
+    asub._validate_authorized(asub.AUTHORIZED_SUBSCRIPTION_ROUTES)  # el arranque real sigue siendo válido
+
+
+@pytest.mark.parametrize("route_id", ["via", "cesar-free-management", *[r for r in _SIETE if r != "cesar-free-prospera-biotech"]])
+def test_singleton_str_en_otra_via_revienta_al_arrancar(route_id):
+    with pytest.raises(ValueError):
+        asub._validate_authorized({route_id: "0" * 64}, {route_id: _ambito(frozenset({_PROSPERA}))})
+
+
+@pytest.mark.parametrize("alias", ["Prospera_biotech", "prospera-biotech", " prospera_biotech", "prospera_biotech\n",
+                                   "PROSPERA_BIOTECH", "prospera", "otro_scope", "2"])
+@pytest.mark.parametrize("route_id", ["via", "cesar-free-nickname-media", "cesar-free-onne-efficiency"])
+def test_alias_str_en_otra_via_revienta_al_arrancar(route_id, alias):
+    with pytest.raises(ValueError):
+        asub._validate_authorized({route_id: "0" * 64}, {route_id: _ambito(frozenset({alias}), "cto_ai_ops")})
+
+
+@pytest.mark.parametrize("ids", [frozenset({2}), frozenset({12}), frozenset({1, 2, 3, 4, 12, 13}), frozenset({14}),
+                                 frozenset({_PROSPERA, 2}), frozenset({"Prospera_biotech"}), frozenset({"otro_scope"})])
+def test_via_de_prospera_solo_admite_su_singleton_str(ids):
+    with pytest.raises(ValueError):
+        asub._validate_authorized({asub.PROSPERA_ROUTE_ID: "0" * 64}, {asub.PROSPERA_ROUTE_ID: _ambito(ids)})
+
+
+@pytest.mark.parametrize("route_id", ["via", "cualquier-nombre-generico", "cesar-free-management"])
+def test_via_generica_con_enteros_sigue_valida(route_id):
+    asub._validate_authorized({route_id: "0" * 64}, {route_id: _ambito(frozenset({2}), "cto_ai_ops")})
+    asub._validate_authorized({route_id: "0" * 64}, {route_id: _ambito(asub.CESAR_COMPANY_IDS, "cto_ai_ops")})
+
+
+def test_el_tipo_de_ambito_admite_int_y_str():
+    assert asub.RouteBinding.__annotations__["company_ids"] == "frozenset[int | str]"
+
+
+@pytest.mark.parametrize("ids", [
+    frozenset({_PROSPERA, 2}), frozenset({_PROSPERA, "otro"}), frozenset({"Prospera_biotech"}),
+    frozenset({"prospera-biotech"}), frozenset({"otro_scope"}), frozenset({True}), frozenset({2.0}),
+    frozenset({"2"}), {_PROSPERA}, [_PROSPERA], (_PROSPERA,), _PROSPERA,
+])
+def test_ambito_con_scope_invalido_revienta(ids):
+    b = asub.RouteBinding(ids, "anthropic", "cso_regulatory_safety_prospera", "0" * 64)
+    with pytest.raises(ValueError):
+        asub._validate_authorized({"via": "0" * 64}, {"via": b})
