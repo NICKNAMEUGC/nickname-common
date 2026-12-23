@@ -4,9 +4,10 @@ SPEC-OFICINA-EJECUTIVA-CHAT-20261214 §6 y `assurance_binding_v1.yaml` (Apps) �
 `subscription_route: NOT_ADMITTED`. Este módulo NO ejecuta nada: no lanza CLIs
 ni modelos, no lee credenciales ni toca la red. Solo decide si un contrato de
 vía y la atestación de un dictamen bastarían para dar por independiente una
-auditoría hecha por suscripción. Mientras no haya una vía autorizada en
-`AUTHORIZED_SUBSCRIPTION_ROUTES` (vacío) el resultado es como mucho
-`AUDIT_PENDING`: ningún contrato se autoriza a sí mismo.
+auditoría hecha por suscripción. Solo una vía cuya huella exacta esté en
+`AUTHORIZED_SUBSCRIPTION_ROUTES` puede salir `ELIGIBLE`, y siempre dentro de su
+ámbito fijo de `ROUTE_BINDINGS` (sociedades y autor exactos); cualquier otra
+queda como mucho en `AUDIT_PENDING`: ningún contrato se autoriza a sí mismo.
 
 Modalidades de vía: `flat_subscription` (plan plano de pago) o `included_free`
 (plan incluido sin pago, solo CLI `codex`). Declarar `included_free` no afirma
@@ -46,8 +47,37 @@ REJECTED = "REJECTED"
 
 # Vías autorizadas: route_id → huella (`fingerprint`) del contrato exacto aprobado.
 # Solo cambia con un SHA nuevo de Common, revisado, y con la decisión de Diego
-# citada en el comentario de cada entrada. Vacío: no hay vía por suscripción.
-AUTHORIZED_SUBSCRIPTION_ROUTES: Mapping[str, str] = MappingProxyType({})
+# citada en el comentario de cada entrada. Cada una exige su ámbito en ROUTE_BINDINGS.
+AUTHORIZED_SUBSCRIPTION_ROUTES: Mapping[str, str] = MappingProxyType({
+    # WI-E4-CESAR-DICTAMEN-INDEPENDIENTE-20261223: Diego autoriza un único informe técnico
+    # nuevo de Óscar para Management y su relectura independiente por César, sin datos
+    # financieros ni gasto. Cuenta Codex Free exclusiva (`included_free`); la huella cubre
+    # la `credential_ref` real, que no vive en este repo.
+    "cesar-free-management": "50b69a938efbd41b62b11f07ba2d131408aec5d037970ad0b187b0c9479cf97b",
+})
+
+
+@dataclass(frozen=True)
+class RouteBinding:
+    """Ámbito inmutable de una vía autorizada; se comprueba siempre, también con firma
+    válida y huella coincidente. `signer_public_key_sha256` es el SHA-256 de la clave
+    pública Ed25519 en bruto (32 bytes) del firmante: el verificador del consumidor debe
+    resolver `signer_key_id` a una clave con ese pin."""
+
+    company_ids: frozenset[int]
+    author_family: str
+    author_actor: str
+    signer_public_key_sha256: str
+
+
+ROUTE_BINDINGS: Mapping[str, RouteBinding] = MappingProxyType({
+    "cesar-free-management": RouteBinding(
+        company_ids=frozenset({2}),  # nickname_management, en exclusiva
+        author_family="anthropic",
+        author_actor="cto_ai_ops",
+        signer_public_key_sha256="ddc75dcb2c5967fe9505dc2f1e4411f95fcba748437a84ca9cbc9224444a63c9",
+    ),
+})
 
 # Familia de modelo de cada CLI de suscripción (misma nomenclatura que
 # `llm.provider_of`). `claude` no está: un auditor Claude nunca es independiente
@@ -103,7 +133,7 @@ _REJECT = frozenset({
     "credencial-de-otro-actor", "api-de-pago", "modalidad-no-admitida", "firma-invalida", "repeticion",
     "fecha-invalida", "caducada", "sociedad-no-coincide", "sociedad-denegada",
     "fuente-no-coincide", "dictamen-no-coincide", "identidad-no-coincide",
-    "objetivo-no-coincide", "autor-no-coincide",
+    "objetivo-no-coincide", "autor-no-coincide", "autor-no-autorizado",
 })
 
 SignatureVerifier = Callable[[str, bytes, str], bool]
@@ -310,6 +340,23 @@ def _attestation_reasons(
     return reasons
 
 
+def _binding_reasons(route: Mapping[str, Any], *, author: Any, company_id: Any) -> list[str]:
+    """Ámbito fijo de una vía autorizada: sociedad y autor exactos, sea cual sea la firma."""
+    route_id = route.get("route_id")
+    if not (isinstance(route_id, str) and route_id in AUTHORIZED_SUBSCRIPTION_ROUTES):
+        return []  # una vía fuera de la allowlist ya queda como mucho pendiente
+    binding = ROUTE_BINDINGS.get(route_id)
+    if binding is None:
+        return ["via-no-autorizada"]
+    reasons = []
+    if _is_id(company_id) and company_id not in binding.company_ids:
+        reasons.append("sociedad-denegada")
+    a = _author_fields(author)  # sin procedencia válida ya queda pendiente
+    if a is not None and (a["family"], a["actor"]) != (binding.author_family, binding.author_actor):
+        reasons.append("autor-no-autorizado")
+    return reasons
+
+
 def evaluate_subscription_audit(
     route: Any,
     *,
@@ -348,6 +395,7 @@ def evaluate_subscription_audit(
             dictamen=dictamen, now=now, seen_nonces=_exact_set(seen_nonces, _NONCE_RE),
             verify_signature=verify_signature,
         )
+        reasons += _binding_reasons(route, author=author, company_id=company_id)
     unique = tuple(dict.fromkeys(reasons))
     if _REJECT_SELF.intersection(unique):
         outcome = REJECTED_SELF_AUDIT
@@ -360,10 +408,17 @@ def evaluate_subscription_audit(
     return SubscriptionAuditDecision(outcome=outcome, reasons=unique, route_fingerprint=route_fp)
 
 
-def _validate_authorized(authorized: Mapping[str, str]) -> None:
+def _validate_authorized(authorized: Mapping[str, str], bindings: Mapping[str, RouteBinding] | None = None) -> None:
+    bindings = ROUTE_BINDINGS if bindings is None else bindings
     for route_id, route_fp in authorized.items():
         if not _exact(_SLUG_RE, route_id) or not _exact(_DIGEST_RE, route_fp):
             raise ValueError("AUTHORIZED_SUBSCRIPTION_ROUTES: entrada mal formada")
+        b = bindings.get(route_id)
+        if not (isinstance(b, RouteBinding) and isinstance(b.company_ids, frozenset) and b.company_ids
+                and all(_is_id(c) for c in b.company_ids) and b.company_ids <= CESAR_COMPANY_IDS
+                and b.author_family in AUTHOR_FAMILIES and _exact(_SLUG_RE, b.author_actor)
+                and _exact(_DIGEST_RE, b.signer_public_key_sha256)):
+            raise ValueError("ROUTE_BINDINGS: vía autorizada sin ámbito válido")
 
 
 _validate_authorized(AUTHORIZED_SUBSCRIPTION_ROUTES)

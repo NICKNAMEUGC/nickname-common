@@ -49,7 +49,7 @@ from nickname_common.llm import AuthorProvenance, SelfAuditRejected, AuditProven
 from nickname_common.llm import router_allowed_for_policy, FINISH_REASONS  # router de complete_for; motivos de fin normalizados
 from nickname_common.llm import complete    # LEGADO: se conserva para quien ya la usa; código nuevo → complete_for
 from nickname_common.ai_policy import policy_for, api_chain, api_chain_for_tier, via_serves_tier, subscription_chain, all_classes, as_dict, POLICY_VERSION, anthropic_direct_allowed, ANTHROPIC_DIRECT_AUTHORIZED, BROKER_RULES
-from nickname_common.assurance_subscription import evaluate_subscription_audit  # auditoría por suscripción: solo validación deny-by-default, hoy ninguna vía autorizada (docs/assurance-subscription-route.md)
+from nickname_common.assurance_subscription import evaluate_subscription_audit  # auditoría por suscripción: validación deny-by-default; única vía fijada `cesar-free-management` (sociedad 2, autor cto_ai_ops), ver docs/assurance-subscription-route.md
 from nickname_common.evals import run_golden, load_golden   # EvalReport con accuracy
 from nickname_common.activity_logger import ActivityLogger  # escribe .ag/decisions_log.md (fcntl + Lock)
 from nickname_common.models import (

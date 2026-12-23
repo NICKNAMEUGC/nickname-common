@@ -2,7 +2,27 @@
 # Vía de suscripción plana para el dictamen de César (assurance_supervisor): viabilidad y contrato mínimo
 # T-E4-ASSURANCE-RUTA-SUSCRIPCION-20261217 · base Common 6bfdd691 · contrato Apps `assurance_binding_v1.yaml` (PROPOSAL)
 
-## Estado (2026-12-23): Codex Free verificado en el CLI, servicio sin habilitar
+## Vía única fijada (2026-12-23): `cesar-free-management`
+
+Diego autoriza específicamente **un único informe técnico nuevo de Óscar para Management y su relectura independiente
+por César**, sin datos financieros ni gasto (WI-E4-CESAR-DICTAMEN-INDEPENDIENTE-20261223). Common fija esa única vía:
+
+- `AUTHORIZED_SUBSCRIPTION_ROUTES = {"cesar-free-management": <huella>}`: la huella (`fingerprint`) cubre el contrato
+  exacto, incluida la `credential_ref` real de la cuenta Codex Free (dominio `nickname_common.llm.credential_ref.v1`), que
+  no vive en este repo ni en sus tests. Cualquier otro contrato o `route_id` sigue cerrado (`via-no-autorizada`).
+- `ROUTE_BINDINGS["cesar-free-management"]`, inmutable y comprobado **siempre**, también con firma válida y huella
+  coincidente: sociedad exclusiva `2` (nickname_management) → otra da `REJECTED` (`sociedad-denegada`); autor exacto
+  `anthropic` / `cto_ai_ops` → otro autor válido da `REJECTED` (`autor-no-autorizado`). La credencial del autor la
+  compara la atestación con la `AuthorProvenance` del consumidor (ref del OAuth efectivo, mismo dominio).
+- `signer_public_key_sha256` del binding es el pin SHA-256 de la clave pública Ed25519 en bruto (32 bytes) de César;
+  `signer_key_id` lleva sus 32 primeros hex. El `verify_signature` del consumidor debe resolver la clave por ese pin.
+  La clave privada y la de Óscar viven fuera de los repos (custodia en el Mini).
+- Siguen obligatorias todas las garantías anteriores: firma verificada por el consumidor, ledger de nonces, inventario
+  de otros actores, objeto auditado, fuentes primarias, autoauditoría y política de pago sin cambios.
+
+La vía no acredita ningún dictamen: `ELIGIBLE` solo saldrá con una atestación real de César sobre el informe real.
+
+## Estado previo (2026-12-23, antes del pin): Codex Free verificado en el CLI
 
 Diego ya autorizó (23/12) el uso condicionado de una cuenta Codex Free exclusiva de César, sin gasto: no queda ninguna
 decisión de gasto pendiente ni posterior. En el Mac Mini (23/12) se verificó, sin
@@ -13,13 +33,12 @@ claves de API: lectura de la cuenta (`account/read`), límites de uso del plan F
 |---|---|
 | Canal CLI `codex` con plan Free, sin claves de pago | Verificado en el Mini (23/12) |
 | Modalidad `included_free` en el validador | Implementada: solo CLI `codex`, familia `openai`, cuenta `chatgpt_assurance_cesar` y actor `assurance_supervisor` exactos; declarada como incluida sin pago (no afirma una suscripción plana de pago) |
-| Vía exacta en `AUTHORIZED_SUBSCRIPTION_ROUTES` | **Vacía (cerrada).** Bloqueo técnico, no de gasto: falta el pin firmado (huella del contrato con la `credential_ref` real, en un SHA revisado) y la custodia de la clave de firma |
+| Vía exacta en `AUTHORIZED_SUBSCRIPTION_ROUTES` | Entonces vacía. **Hoy fijada** `cesar-free-management` (sección anterior), con firmas Ed25519 en custodia del Mini |
 | Relectura primaria con un objeto real | **Pendiente.** El job de auditoría tiene que releer las fuentes primarias de un objeto real con identidad propia y producir su `target_digest` y `source_digests` |
 | Dictamen productivo acreditado | **Ninguno.** No se ha emitido ni verificado ningún dictamen por esta vía |
 
-Hasta que la huella entre en la allowlist con un SHA nuevo de Common revisado, todo dictamen por suscripción
-sigue en `AUDIT_PENDING` (o `REJECTED`). Este documento no contiene identificadores de cuenta, `credential_ref`
-reales ni claves.
+Fuera de la vía fijada, todo dictamen por suscripción sigue en `AUDIT_PENDING` (o `REJECTED`). Este documento no
+contiene `credential_ref` reales ni claves.
 
 ## Dictamen histórico (2026-12-17)
 
@@ -100,8 +119,9 @@ entra en esta vía hasta tenerla; nunca se sustituye por PBS (14) ni por un ente
 1. ~~Decisión de Diego sobre el gasto de un asiento dedicado y sobre los términos del canal~~: Diego autorizó el 2026-12-23
    el uso condicionado de la cuenta Codex Free exclusiva, sin gasto (`included_free`); su autorización es la referencia
    `terms_admitted_ref`. No hace falta ninguna decisión de gasto posterior.
-2. Alta de la cuenta dedicada en `ai_accounts.yaml` y su `credential_ref` (el login en el Mini ya está verificado en el CLI).
-3. Contrato de atestación por sociedad con claves de firma y custodia (Gobierno).
+2. Alta de la cuenta dedicada en `ai_accounts.yaml` (la `credential_ref` ya está calculada en el Mini y cubierta por la huella).
+3. ~~Claves de firma y custodia~~: dos firmas Ed25519 segregadas (César y Óscar) provisionadas fuera de los repos el
+   2026-12-23; el pin público de César está en `ROUTE_BINDINGS`.
 4. Contrato del job de auditoría con relectura de fuentes primarias (Oficina / Review Fixer).
 5. Broker con guarda de actor y credencial, no solo de familia, que llame a `evaluate_subscription_audit`.
-6. SHA nuevo de Common con la huella de la vía en `AUTHORIZED_SUBSCRIPTION_ROUTES`, revisado de forma independiente.
+6. ~~SHA nuevo de Common con la huella de la vía~~: `cesar-free-management`, pendiente de su revisión independiente y merge.
