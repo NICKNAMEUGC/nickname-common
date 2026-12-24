@@ -50,6 +50,7 @@ from nickname_common.llm import router_allowed_for_policy, FINISH_REASONS  # rou
 from nickname_common.llm import complete    # LEGADO: se conserva para quien ya la usa; código nuevo → complete_for
 from nickname_common.ai_policy import policy_for, api_chain, api_chain_for_tier, via_serves_tier, subscription_chain, all_classes, as_dict, POLICY_VERSION, anthropic_direct_allowed, ANTHROPIC_DIRECT_AUTHORIZED, BROKER_RULES
 from nickname_common.assurance_subscription import evaluate_subscription_audit  # auditoría por suscripción: validación deny-by-default; siete vías fijadas, una sociedad cada una (`cesar-free-management` es el piloto; Próspera, el `str` literal `prospera_biotech`), ver docs/assurance-subscription-route.md
+from nickname_common.supabase_agent_rest import SupabaseAgentClient, ServicePolicy, ReadSpec, ChangeSpec, env_credentials  # OPT-IN: PostgREST de la cohorte E11, política cerrada, lecturas GET y cambios solo PENDING_E4; contrato en docs/supabase-agent-rest.md
 from nickname_common.evals import run_golden, load_golden   # EvalReport con accuracy
 from nickname_common.activity_logger import ActivityLogger  # escribe .ag/decisions_log.md (fcntl + Lock)
 from nickname_common.models import (
