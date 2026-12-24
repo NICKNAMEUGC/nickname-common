@@ -20,11 +20,17 @@ Contrato y configuración por nombre: ``docs/supabase-agent-rest.md``.
   no se leen. Antes de transportar se comprueban sus claims contra la política
   (rol derivado de la identidad, identidad, ámbitos, caducidad): nunca se fía
   del ámbito que pide el llamante. ``service_role``, ``anon`` y cualquier otro
-  rol no derivado se rechazan. La firma la verifica el servidor; este módulo no
-  afirma qué permisos SQL, RLS o BYPASSRLS tiene el rol en la base.
+  rol no derivado se rechazan. El JWT sale solo del resolver del runtime, nunca
+  de argumentos del llamante, y esta comprobación local no lo autentica: es
+  Supabase (PostgREST) quien verifica su firma antes de servir datos. La cabecera
+  ``apikey`` solo admite la clave pública de la pasarela (publicable o ``anon``
+  legada), que la identifica y no autoriza nada; una secreta o ``service_role``
+  se rechaza. Este módulo no afirma qué permisos SQL, RLS o BYPASSRLS tiene el
+  rol en la base.
 - Lecturas: solo ``GET``, sin redirecciones, con el filtro de ámbito forzado y
   cada fila comprobada a la vuelta. Cambios de negocio: solo ``PENDING_E4``,
-  un borrador que nunca se transporta.
+  un sobre con antes, después, reversión y firma humana individual requerida
+  que nunca se transporta; si falta una pieza, se deniega.
 - Falta de configuración → ``WAITING_FOR_EXTERNAL_CONFIG`` sin tocar la red.
 - Ni el token ni valores de la petición o la respuesta van a logs, ``repr`` o
   excepciones: razones estáticas y nombres de la política.
@@ -83,6 +89,8 @@ BASE_COMPANY_IDS = frozenset({1, 2, 3, 4, 12, 13})
 ENV_URL = "NK_SUPABASE_URL"
 ENV_GATEWAY_KEY = "NK_SUPABASE_GATEWAY_KEY"
 ENV_ROLE_JWT_PREFIX = "NK_SUPABASE_ROLE_JWT_"
+PUBLISHABLE_KEY_PREFIX = "sb_publishable_"
+HUMAN_INDIVIDUAL_SIGNATURE = "human_individual"
 
 _IDENT = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 # Ámbito con nombre: empieza por letra, así nunca se confunde con una sociedad numérica.
@@ -201,6 +209,19 @@ def _jwt_claims(token: str) -> dict | None:
     return claims if isinstance(claims, dict) else None
 
 
+def _is_public_gateway_key(key) -> bool:
+    """Solo identifica la clave pública de la pasarela; no autoriza nada ni decide el rol.
+
+    Admite la publicable (``sb_publishable_…``) o la ``anon`` legada (JWT con ``role=anon``).
+    Una secreta (``sb_secret_…``), ``service_role`` o cualquier otra se rechaza."""
+    if not isinstance(key, str):
+        return False
+    if key.startswith(PUBLISHABLE_KEY_PREFIX):
+        return len(key) > len(PUBLISHABLE_KEY_PREFIX)
+    claims = _jwt_claims(key)
+    return claims is not None and claims.get("role") == "anon"
+
+
 def env_credentials(environ: Mapping[str, str] | None = None) -> Callable[[str], RoleCredential | None]:
     """Resolver por nombre de variable. Solo lee las tres variables del contrato."""
     env = os.environ if environ is None else environ
@@ -263,6 +284,8 @@ class SupabaseAgentClient:
             return "configuración ausente"
         if not isinstance(cred, RoleCredential) or not _URL.match(cred.url or ""):
             return "URL de Supabase no admitida"
+        if not _is_public_gateway_key(cred.gateway_key):
+            raise SupabaseScopeError("la clave de pasarela no es una clave pública identificable")
         claims = _jwt_claims(cred.role_jwt or "")
         if claims is None:
             return "credencial ilegible"
@@ -318,15 +341,35 @@ class SupabaseAgentClient:
             out.append({col: row[col] for col in spec.columns})
         return SupabaseOutcome(OK, rows=tuple(out))
 
-    def propose_change(self, operation: str, scope, values: Mapping) -> SupabaseOutcome:
-        """Cambio de negocio: borrador ``PENDING_E4``. Nunca se transporta ni se ejecuta."""
+    def propose_change(self, operation: str, scope, *, before: Mapping, after: Mapping,
+                       signer: str) -> SupabaseOutcome:
+        """Cambio de negocio: sobre ``PENDING_E4`` completo o denegado. Nunca se transporta ni se ejecuta.
+
+        Exige el estado anterior y el posterior de las mismas columnas y la persona que debe
+        firmarlo; el paso de reversión (volver a ``before``) y el requisito de firma humana
+        individual, ligado a la huella del contenido, se completan aquí. Sin firma no hay E4."""
         spec = self._policy.changes.get(operation)
         if spec is None:
             raise SupabaseScopeError("operación de cambio fuera de la política")
         self._check_scope(scope)
-        if not isinstance(values, Mapping) or not values or not set(values) <= set(spec.columns):
-            raise SupabaseScopeError(f"{operation}: columnas no admitidas")
-        pending = {"identity": self._policy.identity, "operation": operation, "table": spec.table,
-                   "scope_column": spec.scope_column, "scope": scope, "values": dict(values)}
-        pending["fingerprint"] = fingerprint(pending)
-        return SupabaseOutcome(PENDING_E4, reason="cambio de negocio pendiente de E4", pending=pending)
+        for part in (before, after):
+            if not isinstance(part, Mapping) or not part or not set(part) <= set(spec.columns):
+                raise SupabaseScopeError(f"{operation}: antes o después ausente o con columnas no admitidas")
+        if set(before) != set(after) or dict(before) == dict(after):
+            raise SupabaseScopeError(f"{operation}: antes y después no describen un cambio")
+        if not isinstance(signer, str) or not signer.strip() or signer in COHORT_E11 \
+                or signer.startswith("nk_agent_"):
+            raise SupabaseScopeError(f"{operation}: falta la persona firmante individual")
+        content = {"identity": self._policy.identity, "operation": operation, "table": spec.table,
+                   "scope_column": spec.scope_column, "scope": scope,
+                   "before": dict(before), "after": dict(after),
+                   "rollback": {"operation": operation, "scope": scope, "values": dict(before)},
+                   "signer": signer}
+        content_fp = fingerprint(content)
+        pending = content | {
+            "fingerprint": content_fp,
+            "signature": {"required": HUMAN_INDIVIDUAL_SIGNATURE, "signer": signer,
+                          "content_fingerprint": content_fp, "status": "UNSIGNED"},
+            "executed": False,
+        }
+        return SupabaseOutcome(PENDING_E4, reason="cambio de negocio pendiente de firma y E4", pending=pending)

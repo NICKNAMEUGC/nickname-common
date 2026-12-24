@@ -27,12 +27,18 @@ from nickname_common.supabase_agent_rest import (
 IDENTITY = "nickname-facturas-agent/worker"
 NOW = 1_800_000_000
 URL = "https://proyecto.supabase.co"
+GATEWAY = "sb_publishable_sintetica"
 COHORT_FILE = Path("/Users/diegomoreno/.local/state/nickname/arq-y2-v3/ensayos/e4-s01co-1/cohorte")
 
 
 def jwt(**claims):
     body = {"role": role_for(IDENTITY), "nk_identity": IDENTITY, "nk_scopes": [12], "exp": NOW + 60} | claims
     seg = base64.urlsafe_b64encode(json.dumps(body).encode()).rstrip(b"=").decode()
+    return f"cabecera.{seg}.firma-sintetica"
+
+
+def anon_key():
+    seg = base64.urlsafe_b64encode(json.dumps({"role": "anon"}).encode()).rstrip(b"=").decode()
     return f"cabecera.{seg}.firma-sintetica"
 
 
@@ -55,7 +61,7 @@ class Http:
 
 
 def client(http=None, token=None, policy=POLICY):
-    cred = RoleCredential(URL, "clave-pasarela-sintetica", token or jwt())
+    cred = RoleCredential(URL, GATEWAY, token or jwt())
     return SupabaseAgentClient(policy, credentials=lambda identity: cred, http_get=http or Http(),
                                clock=lambda: NOW)
 
@@ -70,7 +76,7 @@ def test_caso_real_lectura_facturas_de_una_sociedad():
     assert url == (f"{URL}/rest/v1/facturas?select=id%2Cnumero%2Cestado%2Ccompany_id"
                    "&company_id=eq.12&estado=eq.abierta&limit=50")
     assert headers["Authorization"] == f"Bearer {jwt()}"
-    assert headers["apikey"] == "clave-pasarela-sintetica"
+    assert headers["apikey"] == GATEWAY
 
 
 def test_cohorte_e11_son_23_identidades_con_rol_y_variable_propios():
@@ -174,12 +180,51 @@ def test_http_no_satisfactorio_no_expone_token():
     assert exc.value.status == 401 and jwt() not in str(exc.value)
 
 
-def test_cambio_de_negocio_queda_pendiente_e4_sin_transporte():
+def test_cambio_de_negocio_sobre_completo_pendiente_e4_sin_transporte():
     http = Http()
-    out = client(http).propose_change("marcar_revisada", 12, {"estado": "revisada"})
-    assert out.status == PENDING_E4 and out.pending["scope"] == 12 and http.calls == []
-    with pytest.raises(SupabaseScopeError):
-        client(http).propose_change("marcar_revisada", 12, {"company_id": 8})
+    out = client(http).propose_change("marcar_revisada", 12, before={"estado": "abierta"},
+                                      after={"estado": "revisada"}, signer="persona.revisora")
+    p = out.pending
+    assert out.status == PENDING_E4 and http.calls == [] and p["executed"] is False
+    assert p["before"] == {"estado": "abierta"} and p["after"] == {"estado": "revisada"}
+    assert p["rollback"] == {"operation": "marcar_revisada", "scope": 12, "values": {"estado": "abierta"}}
+    assert p["signature"] == {"required": "human_individual", "signer": "persona.revisora",
+                              "content_fingerprint": p["fingerprint"], "status": "UNSIGNED"}
+
+
+def test_cambio_sin_antes_despues_o_firmante_humano_se_deniega():
+    c = client()
+    ok = {"before": {"estado": "abierta"}, "after": {"estado": "revisada"}, "signer": "persona.revisora"}
+    for bad in ({"before": {}}, {"after": {"company_id": 8}}, {"after": {"estado": "abierta"}},
+                {"signer": ""}, {"signer": IDENTITY}, {"signer": role_for(IDENTITY)}):
+        with pytest.raises(SupabaseScopeError):
+            c.propose_change("marcar_revisada", 12, **(ok | bad))
+    with pytest.raises(TypeError):
+        c.propose_change("marcar_revisada", 12, {"estado": "revisada"})
+
+
+def test_huella_liga_el_contenido_y_el_firmante():
+    c = client()
+    a = c.propose_change("marcar_revisada", 12, before={"estado": "abierta"}, after={"estado": "revisada"},
+                         signer="persona.a").pending["fingerprint"]
+    b = c.propose_change("marcar_revisada", 12, before={"estado": "abierta"}, after={"estado": "revisada"},
+                         signer="persona.b").pending["fingerprint"]
+    assert a != b
+
+
+def test_pasarela_solo_admite_clave_publica_identificable():
+    http = Http()
+    for key in ("sb_secret_sintetica", jwt(role="service_role"), jwt(), "cualquier-cosa", "sb_publishable_"):
+        cred = RoleCredential(URL, key, jwt())
+        c = SupabaseAgentClient(POLICY, credentials=lambda identity, cred=cred: cred, http_get=http,
+                                clock=lambda: NOW)
+        with pytest.raises(SupabaseScopeError) as exc:
+            c.read("facturas_abiertas", 12)
+        assert key not in str(exc.value)
+    assert http.calls == []
+    anon = RoleCredential(URL, anon_key(), jwt())
+    c = SupabaseAgentClient(POLICY, credentials=lambda identity: anon, http_get=http, clock=lambda: NOW)
+    assert c.read("facturas_abiertas", 12).status == OK
 
 
 def test_redirecciones_desactivadas():
@@ -187,4 +232,4 @@ def test_redirecciones_desactivadas():
 
 
 def test_repr_sin_credencial():
-    assert jwt() not in repr(client()) and "clave-pasarela" not in repr(client())
+    assert jwt() not in repr(client()) and GATEWAY not in repr(client())
