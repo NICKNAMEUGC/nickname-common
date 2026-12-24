@@ -22,7 +22,7 @@ pytestmark = pytest.mark.skipif(not DSN or not shutil.which("psql"),
                                 reason="requiere NK_PG18_TEST_DSN (PG18 desechable) y psql")
 
 CONTRACT = TableContract("prueba", "nk_rls_t", "aprobacion",
-                         (RoleScope("nk_rls_t_a", frozenset({12})), RoleScope("nk_rls_t_b", frozenset({2}))),
+                         (RoleScope("nk_rls_t_a", 12), RoleScope("nk_rls_t_b", 2)),
                          "tests/test_rls_plan_pg18.py")
 
 SETUP = """

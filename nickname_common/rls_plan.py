@@ -8,12 +8,12 @@ paso de despliegue revisado, nunca al arrancar. Contrato y exclusiones: ``docs/r
 
 Por tabla:
 - ``ENABLE`` y ``FORCE ROW LEVEL SECURITY`` (FORCE somete también al propietario).
-- Por cada rol segregado del contrato, una política PERMISSIVE y otra RESTRICTIVE ``FOR ALL TO
-  <rol>`` con el mismo predicado en ``USING`` y ``WITH CHECK``: la sociedad de la fila tiene que
-  estar en las acreditadas para ese rol, fijadas por el propietario en la propia política, Y
-  coincidir con ``nk.company_id`` de la sesión. El parámetro de sesión solo estrecha: una sociedad
-  que el propietario no acreditó al rol no se ve ni se escribe aunque la sesión la pida, y sin
-  parámetro no se ve nada. La RESTRICTIVE impide que otra política permisiva lo amplíe.
+- Un rol segregado por sociedad (``company_role(consumidor, sociedad)``): cada rol acredita UNA
+  sola sociedad en todo el plan, así que variar ``nk.company_id`` nunca da acceso a otra. Por rol,
+  una política PERMISSIVE y otra RESTRICTIVE ``FOR ALL TO <rol>`` con el mismo predicado en
+  ``USING`` y ``WITH CHECK``: la fila es de la sociedad del rol, fijada por el propietario en la
+  propia política, Y coincide con ``nk.company_id`` de la sesión (comprobación de coherencia; sin
+  parámetro no se ve nada). La RESTRICTIVE impide que otra política permisiva lo amplíe.
 - Antes de tocar nada, un bloque de guarda falla cerrado si la tabla o la columna (entera, NOT
   NULL) no existen, si el estado RLS previo no es el declarado, o si un rol no existe, es
   superusuario, tiene BYPASSRLS, pertenece a un rol que los tenga o pertenece al propietario
@@ -52,7 +52,12 @@ class RlsContractError(ValueError):
 @dataclass(frozen=True)
 class RoleScope:
     role: str
-    company_ids: frozenset
+    company_id: int
+
+
+def company_role(consumer: str, company_id: int) -> str:
+    """Nombre de contrato del rol de un consumidor para UNA sociedad. No afirma que exista."""
+    return f"{role_for(consumer)}__c{company_id}"
 
 
 @dataclass(frozen=True)
@@ -67,17 +72,36 @@ class TableContract:
     prior_rls_forced: bool = False
 
 
-# Lista explícita. Solo tablas operativas leídas en los esquemas locales de los agentes, con
-# `company_id` entero NOT NULL y sociedades declaradas por el propio agente. Las excluidas y su
+def _roles(consumer: str, company_ids: tuple) -> tuple:
+    return tuple(RoleScope(company_role(consumer, c), c) for c in company_ids)
+
+
+_ONNE_SALES = "nickname-onne-sales-agent"
+
+# Lista explícita. Solo tablas operativas leídas en los esquemas locales de los agentes (git show),
+# con `company_id` entero NOT NULL y sociedades declaradas por el propio agente. Las excluidas y su
 # motivo están en docs/rls-company-plan.md; añadir una exige su contrato completo.
 CONTRACTS_V1: tuple = (
     TableContract(
         consumer="nickname-finance-dept",
         schema="public",
         table="aprobacion",
-        roles=(RoleScope(role_for("nickname-finance-dept"), frozenset({1, 2, 3, 4, 12, 13})),),
+        # finanzas/vendor/odoo_mastery/cfo/config.py COMPANIES, sin la 8.
+        roles=_roles("nickname-finance-dept", (1, 2, 3, 4, 12, 13)),
         source="nickname-finance-dept alembic/versions/0004_aprobaciones.py",
     ),
+    *(TableContract(
+        consumer=_ONNE_SALES,
+        schema="public",
+        table=table,
+        roles=_roles(_ONNE_SALES, (1,)),  # CHECK (company_id = 1) de su migración: ONNE EFFICIENCY
+        source=f"{_ONNE_SALES} @031917f migrations/{migration}.sql",
+    ) for table, migration in (
+        ("collab_payment_link_command", "104_collab_payment_link_effect"),
+        ("collab_supplier_invoice_command", "105_collab_supplier_invoice_effect"),
+        ("collab_campaign_command", "108_collab_campaign_effect"),
+        ("collab_master_data_handoff_command", "109_collab_master_data_handoff"),
+    )),
 )
 
 
@@ -107,10 +131,9 @@ def _validate(contract: TableContract) -> None:
         if not isinstance(scope, RoleScope) or _ident(scope.role, "rol") in _DENIED_ROLES \
                 or scope.role.startswith("pg_"):
             raise RlsContractError("rol reservado o malformado")
-        ids = scope.company_ids
-        if not isinstance(ids, frozenset) or not ids or any(
-                type(c) is not int or c in DENIED_COMPANY_IDS or c not in BASE_COMPANY_IDS for c in ids):
-            raise RlsContractError("sociedades no acreditables")
+        cid = scope.company_id
+        if type(cid) is not int or cid in DENIED_COMPANY_IDS or cid not in BASE_COMPANY_IDS:
+            raise RlsContractError("sociedad no acreditable")
 
 
 def _q(ident: str) -> str:
@@ -125,9 +148,8 @@ def _policy(kind: str, role: str) -> str:
     return f"nk_rls_{kind}_{fingerprint(role)[:16]}"
 
 
-def _predicate(column: str, company_ids: frozenset) -> str:
-    ids = ",".join(str(c) for c in sorted(company_ids))
-    return (f"({_q(column)} = ANY (ARRAY[{ids}]::integer[]) AND {_q(column)} = "
+def _predicate(column: str, company_id: int) -> str:
+    return (f"({_q(column)} = {company_id} AND {_q(column)} = "
             f"nullif(current_setting({_lit(SESSION_COMPANY_SETTING)}, true), '')::integer)")
 
 
@@ -159,7 +181,7 @@ def upgrade_sql(contract: TableContract) -> str:
              f"ALTER TABLE {rel} ENABLE ROW LEVEL SECURITY;",
              f"ALTER TABLE {rel} FORCE ROW LEVEL SECURITY;"]
     for scope in contract.roles:
-        pred = _predicate(col, scope.company_ids)
+        pred = _predicate(col, scope.company_id)
         for kind, mode in (("p", "PERMISSIVE"), ("r", "RESTRICTIVE")):
             lines.append(f"CREATE POLICY {_policy(kind, scope.role)} ON {rel} AS {mode} FOR ALL "
                          f"TO {_q(scope.role)} USING {pred} WITH CHECK {pred};")
@@ -192,8 +214,12 @@ def plan(contracts: tuple = CONTRACTS_V1) -> tuple:
     """Pasos versionados del plan, uno por tabla. Lista vacía o contrato incompleto → error."""
     if not isinstance(contracts, tuple) or not contracts:
         raise RlsContractError("sin contratos: no hay plan")
-    steps, seen = [], set()
+    steps, seen, role_company = [], set(), {}
     for c in contracts:
+        for scope in getattr(c, "roles", ()) or ():
+            if isinstance(scope, RoleScope) and role_company.setdefault(scope.role, scope.company_id) \
+                    != scope.company_id:
+                raise RlsContractError("un rol acredita una sola sociedad en todo el plan")
         up, down = upgrade_sql(c), downgrade_sql(c)
         key = (c.consumer, c.schema, c.table)
         if key in seen:
