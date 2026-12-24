@@ -298,6 +298,32 @@ except UsageLedgerError as exc:
 - **Una unidad de gasto = un único libro completo**. No protege una credencial o un tope repartidos entre varios libros, ni las llamadas que salgan por `reserve` sin tope o sin pasar por el libro.
 - El libro no acredita la autoridad ni la vigencia del tope y de la apertura, que `at` sea la hora real, que el máximo sea cierto ni el límite efectivo del proveedor. Si el coste real supera el máximo declarado, se registra tal cual y puede rebasar el tope; la siguiente reserva ya lo cuenta.
 
+### Prueba de precio del intento (`confirmed_event`, opt-in, S0.2a)
+`confirmed_event(event, status, text)` devuelve **el mismo** `event` solo si la respuesta cruda del intento prueba su precio completo; si no, `None`. Nadie la llama por defecto: `complete_for`, `complete`, `settle` y el cálculo de coste no cambian. Sirve igual a los tres consumidores (Ops y los otros dos servicios que liquidan en el libro), con este patrón:
+
+```python
+import dataclasses
+from nickname_common.models import CostSource
+from nickname_common.usage_ledger import confirmed_event
+
+crudo = []
+def post(url, headers, body, timeout):          # envuelve el http_post que ya use el servicio
+    status, text = http_post_real(url, headers, body, timeout)
+    crudo.append((status, text))                 # en memoria; nunca al log
+    return status, text
+
+res = complete_for(clase, mensajes, guard=..., http_post=post)
+ev = confirmed_event(res.usage_event, *crudo[-1])   # el intento servido es el último
+if ev is None:                                   # sin precio probado: no liquidar como gasto cierto
+    ev = dataclasses.replace(res.usage_event, cost_micros=None, cost_source=CostSource.UNAVAILABLE)
+ledger.settle(intento, ev)                       # cost_unknown bloquea en vez de liquidar 0
+```
+
+- Exige HTTP 200; evento `served`, `provider` `openrouter:*`, USD y `cost_source=provider_response` (nunca catálogo); `usage.is_byok` booleano explícito; `usage.cost` numérico JSON, finito y ≥ 0; con BYOK, además `cost_details.upstream_inference_cost`. El total (cost + upstream con BYOK, solo cost sin él) se suma en `Decimal`, sin floats, y se redondea una vez a micros (mitad al par): tiene que coincidir con `event.cost_micros`.
+- Devuelve `None` si: falta `is_byok` o `cost`; hay BYOK sin upstream (el caso real de Ops: `is_byok=true`, `cost=0` y sin upstream se liquidaba 0 y dejaba pasar otra llamada); sin BYOK, upstream es distinto de 0 y de `cost`; hay claves repetidas, `NaN`/`Infinity` o cualquier error decimal; aparece una `currency` explícita distinta de `USD` en la respuesta, `usage` o `cost_details`; o `server_tool_cost` o `upstream_inference_request_cost` son positivos o no válidos. Esos dos cargos no se convierten, suman ni atribuyen, porque la respuesta no acredita que `cost` los incluya.
+- Admite el doble cero expreso (BYOK con `cost=0` y `upstream=0`) y el ordinario explícito (`is_byok=false` con `cost`, y upstream ausente, 0 o igual a `cost`).
+- No registra el cuerpo, no muta el evento ni el texto del resultado y no inventa gasto.
+
 ## Env vars (del consumidor)
 | Variable | Módulo | Default |
 |---|---|---|
