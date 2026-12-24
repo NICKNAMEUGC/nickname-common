@@ -35,6 +35,7 @@ NO es un `BudgetStore`: ver «Libro de uso persistente» en CLAUDE.md.
 from __future__ import annotations
 
 import copy
+import json
 import os
 import re
 import sqlite3
@@ -44,6 +45,7 @@ from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import ROUND_HALF_EVEN, Decimal
 from enum import Enum
 from pathlib import Path
 from typing import TypeVar
@@ -528,3 +530,99 @@ class UsageLedger:
         ):
             _check_attempt(row, first_period)
         return first_period
+
+
+# --- Prueba de precio de un intento OpenRouter (S0.2a, optativa) ---------------
+# Nadie la llama por defecto y no cambia `complete_for`, `settle` ni el cálculo de
+# `llm._result_cost`. El consumidor captura la respuesta CRUDA de su `http_post`
+# (estado y texto) del intento servido y la pasa con el evento antes de `settle`.
+
+_MICROS = Decimal(1_000_000)
+# Cargos adicionales conocidos de Chat. No se convierten, suman ni atribuyen: como la
+# respuesta no acredita si `cost` ya los incluye, uno positivo deja el precio sin probar.
+_EXTRA_CHARGES = ("server_tool_cost", "upstream_inference_request_cost")
+
+
+class _Unproven(Exception):
+    """Respuesta que no prueba el precio completo: `confirmed_event` devuelve None."""
+
+
+def _strict_object(pairs: list[tuple[str, object]]) -> dict:
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise _Unproven  # clave repetida: desglose contradictorio
+    return data
+
+
+def _no_constant(_name: str) -> object:
+    raise _Unproven  # NaN / Infinity
+
+
+def _usd(value: object) -> Decimal:
+    """Importe USD del cuerpo, sin floats: entero o decimal JSON, finito y no negativo."""
+    if isinstance(value, bool) or not isinstance(value, (int, Decimal)):
+        raise _Unproven
+    amount = Decimal(value)
+    if not amount.is_finite() or amount < 0:
+        raise _Unproven
+    return amount
+
+
+def _check_currency_and_extras(*parts: object) -> None:
+    for part in parts:
+        if part is None:
+            continue
+        if not isinstance(part, dict):
+            raise _Unproven
+        if "currency" in part and part["currency"] != "USD":
+            raise _Unproven  # moneda explícita contradictoria con el contrato USD
+        for key in _EXTRA_CHARGES:
+            if part.get(key) is not None and _usd(part[key]) != 0:
+                raise _Unproven  # cargo adicional sin inclusión acreditada
+
+
+def confirmed_event(event: LLMUsageEventV1, status: int, text: str) -> LLMUsageEventV1 | None:
+    """Devuelve `event` tal cual SOLO si la respuesta cruda prueba el precio completo del intento.
+
+    `status` y `text` son los dos valores crudos que devolvió el `http_post` del intento
+    servido. Exige: HTTP 200; evento servido de OpenRouter (`provider` «openrouter:…»), en
+    USD y con `cost_source=provider_response` (nunca catálogo); `usage.is_byok` booleano
+    explícito; `usage.cost` válido y, con BYOK, también
+    `usage.cost_details.upstream_inference_cost`. Sin BYOK, un upstream distinto de cero que
+    no repita `cost` es contradictorio. El total (cost + upstream con BYOK, cost sin él) se
+    suma en `Decimal` y se redondea UNA vez a micros (mitad al par); debe coincidir con
+    `event.cost_micros`. Una `currency` explícita distinta de «USD» en la respuesta, `usage` o
+    `cost_details`, o un `server_tool_cost` / `upstream_inference_request_cost` positivo o no
+    válido en `usage` o `cost_details` (no se suma ni se atribuye: la inclusión no consta), y
+    cualquier error decimal → None. Cualquier otra cosa → None: el precio no está probado.
+    No registra el cuerpo, no muta el evento ni el texto y no inventa gasto.
+    """
+    if not isinstance(event, LLMUsageEventV1) or type(status) is not int or status != 200:
+        return None
+    if (event.outcome is not LLMOutcome.SERVED or event.cost_source is not CostSource.PROVIDER_RESPONSE
+            or event.cost_currency != "USD" or not event.provider.startswith("openrouter:")
+            or type(event.cost_micros) is not int or event.cost_micros < 0 or not isinstance(text, str)):
+        return None
+    try:
+        payload = json.loads(text, parse_float=Decimal, parse_constant=_no_constant,
+                             object_pairs_hook=_strict_object)
+        usage = payload["usage"]
+        byok = usage["is_byok"]
+        if type(byok) is not bool:
+            return None
+        cost = _usd(usage["cost"])
+        details = usage.get("cost_details")
+        _check_currency_and_extras(payload, usage, details)
+        upstream_raw = None if details is None else details.get("upstream_inference_cost")
+        if byok:
+            total = cost + _usd(upstream_raw)
+        else:
+            if upstream_raw is not None:
+                upstream = _usd(upstream_raw)
+                if upstream != 0 and upstream != cost:
+                    return None
+            total = cost
+        micros = (total * _MICROS).to_integral_value(rounding=ROUND_HALF_EVEN)
+    except (_Unproven, ArithmeticError, ValueError, TypeError, KeyError, RecursionError):
+        return None  # incluye cualquier error decimal (InvalidOperation, Overflow…)
+    return event if micros == event.cost_micros else None
