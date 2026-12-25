@@ -950,12 +950,12 @@ def test_no_es_un_budget_store_y_el_guard_falla_en_cerrado(ledger):
     assert info.value.reason is BudgetBlockedReason.STORE_UNAVAILABLE
 
 
-def test_el_ejemplo_de_claude_md_funciona_y_no_se_autoriza_a_si_mismo(tmp_path, monkeypatch):
-    section = (REPO / "CLAUDE.md").read_text(encoding="utf-8").split("## Libro de uso persistente", 1)[1]
+def test_el_ejemplo_de_la_guia_funciona_y_no_se_autoriza_a_si_mismo(tmp_path, monkeypatch):
+    section = (REPO / "docs/libro-de-uso.md").read_text(encoding="utf-8").split("## Libro de uso persistente", 1)[1]
     example = section.split("```python\n", 1)[1].split("```", 1)[0]
     monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
     names = {}
-    exec(compile(example, "CLAUDE.md", "exec"), names)
+    exec(compile(example, "docs/libro-de-uso.md", "exec"), names)
     book, check, january = names["ledger"], names["comprobar_margen"], names["enero"]
     february = datetime(2027, 2, 1, tzinfo=timezone.utc)
     assert book.month_used_micros(january) == 82
@@ -967,12 +967,12 @@ def test_el_ejemplo_de_claude_md_funciona_y_no_se_autoriza_a_si_mismo(tmp_path, 
         check("autorizado", january, "autorizado")
 
 
-def test_el_ejemplo_con_tope_de_claude_md_funciona(tmp_path, monkeypatch):
-    section = (REPO / "CLAUDE.md").read_text(encoding="utf-8").split("### Reserva con tope", 1)[1]
+def test_el_ejemplo_con_tope_de_la_guia_funciona(tmp_path, monkeypatch):
+    section = (REPO / "docs/libro-de-uso.md").read_text(encoding="utf-8").split("### Reserva con tope", 1)[1]
     example = section.split("```python\n", 1)[1].split("```", 1)[0]
     monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
     names = {}
-    exec(compile(example, "CLAUDE.md", "exec"), names)
+    exec(compile(example, "docs/libro-de-uso.md", "exec"), names)
     assert names["ledger"].month_used_micros(JAN) == 82
     assert names["rechazo"] == "month_limit_exceeded"
 

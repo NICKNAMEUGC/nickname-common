@@ -9,7 +9,7 @@ modelo, nunca decide si la llamada hace falta (eso lo decide el job con su
 propia huella/delta, ver `nickname_common.fingerprint`).
 
 Diseño deliberado:
-  - Cero dependencias externas (regla del repo, ver CLAUDE.md): el estado de
+  - Cero dependencias externas (regla del repo, ver AGENTS.md): el estado de
     gasto acumulado lo guarda el CONSUMIDOR (Railway Volume, tabla, lo que
     tenga) detrás de un `BudgetStore` — este módulo no sabe de ficheros ni
     de bases de datos, solo de la decisión aritmética.
