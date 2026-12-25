@@ -29,7 +29,7 @@ Decisiones:
     huella para detectar discrepancias). Los errores llevan un código fijo, sin
     valores, rutas ni la excepción original.
 
-NO es un `BudgetStore`: ver «Libro de uso persistente» en CLAUDE.md.
+NO es un `BudgetStore`: ver docs/libro-de-uso.md.
 """
 
 from __future__ import annotations
