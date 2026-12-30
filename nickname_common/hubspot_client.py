@@ -128,6 +128,12 @@ class HubSpotService:
 
         return all_results
 
+    # HubSpot guarda la fecha de modificación de los contactos en otra propiedad:
+    # en ellos 'hs_lastmodifieddate' viene vacía y filtrar por ella devuelve 0
+    # resultados sin error.
+    MODIFIED_DATE_PROPERTY = {"contacts": "lastmodifieddate"}
+    DEFAULT_MODIFIED_DATE_PROPERTY = "hs_lastmodifieddate"
+
     def search_modified(self, object_type: str, since_ms: int,
                         properties: List[str], limit: int = 100) -> List[Dict]:
         """Busca registros modificados desde un timestamp (para sync incremental).
@@ -137,21 +143,27 @@ class HubSpotService:
             since_ms: Epoch timestamp en milisegundos (0 = fetch all)
             properties: Lista de propiedades a devolver
             limit: Batch size por request (max 100)
+
+        Pide, ordena y filtra por la fecha de modificación propia del objeto:
+        'lastmodifieddate' en 'contacts' y 'hs_lastmodifieddate' en el resto.
         """
+        modified_property = self.MODIFIED_DATE_PROPERTY.get(
+            object_type, self.DEFAULT_MODIFIED_DATE_PROPERTY
+        )
         props = list(properties)
-        if "hs_lastmodifieddate" not in props:
-            props.append("hs_lastmodifieddate")
+        if modified_property not in props:
+            props.append(modified_property)
 
         body = {
             "properties": props,
             "limit": min(limit, 100),
-            "sorts": [{"propertyName": "hs_lastmodifieddate", "direction": "ASCENDING"}],
+            "sorts": [{"propertyName": modified_property, "direction": "ASCENDING"}],
         }
 
         if since_ms > 0:
             body["filterGroups"] = [{
                 "filters": [{
-                    "propertyName": "hs_lastmodifieddate",
+                    "propertyName": modified_property,
                     "operator": "GTE",
                     "value": str(since_ms),
                 }]
